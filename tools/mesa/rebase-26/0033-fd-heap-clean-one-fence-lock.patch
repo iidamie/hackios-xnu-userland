@@ -1,0 +1,184 @@
+--- a/src/freedreno/drm/freedreno_bo.c
++++ b/src/freedreno/drm/freedreno_bo.c
+@@ -81,6 +81,15 @@
+          p_atomic_inc(&fd_bo_stats.fl_other);
+       break;
+    }
++
++   /* Heap allocations are most of the notes, in backboardd more than ten for each of the other
++    * kinds, and every clock read traps into the kernel here: EL0 cannot read the counter that
++    * the 24 MHz Mach timebase is scaled from. One heap note in 256 reads the clock, the other
++    * kinds every time. */
++   static uint32_t heap_notes;
++   if ((kind == FD_BO_STAT_DEFAULT_HEAP || kind == FD_BO_STAT_RING_HEAP) &&
++       (p_atomic_inc_return(&heap_notes) & 255) != 0)
++      return;
+ 
+    uint64_t now = os_time_get_nano();
+    uint64_t since = READ_ONCE(fd_bo_stats.since_ns);
+@@ -1071,12 +1080,23 @@
+       return FD_BO_STATE_IDLE;
+ 
+    simple_mtx_lock(&fence_lock);
+-   cleanup_fences(bo);
++   enum fd_bo_state state = fd_bo_state_locked(bo);
+    simple_mtx_unlock(&fence_lock);
+ 
+-   if (!bo->nr_fences)
+-      return FD_BO_STATE_IDLE;
++   return state;
++}
+ 
+-   return FD_BO_STATE_BUSY;
++enum fd_bo_state
++fd_bo_state_locked(struct fd_bo *bo)
++{
++   simple_mtx_assert_locked(&fence_lock);
++
++   if (bo->alloc_flags & (_FD_BO_EXPORTED | _FD_BO_NOSYNC))
++      return FD_BO_STATE_UNKNOWN;
++
++   if (bo->nr_fences)
++      cleanup_fences(bo);
++
++   return bo->nr_fences ? FD_BO_STATE_BUSY : FD_BO_STATE_IDLE;
+ }
+ 
+--- a/src/freedreno/drm/freedreno_bo_heap.c
++++ b/src/freedreno/drm/freedreno_bo_heap.c
+@@ -62,14 +62,6 @@
+    free(heap);
+ }
+ 
+-static bool
+-sa_idle(struct fd_bo *bo)
+-{
+-   enum fd_bo_state state = fd_bo_state(bo);
+-   assert(state != FD_BO_STATE_UNKNOWN);
+-   return state == FD_BO_STATE_IDLE;
+-}
+-
+ /**
+  * The backing block is determined by the offset within the heap, since all
+  * the blocks are equal size
+@@ -182,15 +174,84 @@
+    return s->heap->blocks[block_idx(s)];
+ }
+ 
++/* Records the fences a busy entry still waits on, the oldest one per pipe (fence_lock held). */
+ static void
++heap_clean_note(struct fd_bo_heap *heap, struct fd_bo *bo)
++{
++   for (uint32_t n = 0; n < bo->nr_fences && heap->clean_waits <= ARRAY_SIZE(heap->clean_wait); n++) {
++      struct fd_fence *f = bo->fences[n];
++      unsigned i = 0;
++
++      while (i < heap->clean_waits && heap->clean_wait[i].pipe != f->pipe)
++         i++;
++      if (i == ARRAY_SIZE(heap->clean_wait)) {
++         heap->clean_waits = ARRAY_SIZE(heap->clean_wait) + 1;
++         return;
++      }
++      if (i == heap->clean_waits) {
++         heap->clean_wait[i].pipe = f->pipe;
++         heap->clean_wait[i].fence = f->ufence;
++         heap->clean_waits++;
++      } else if (fd_fence_before(f->ufence, heap->clean_wait[i].fence)) {
++         heap->clean_wait[i].fence = f->ufence;
++      }
++   }
++}
++
++/* Whether an entry the last clean found busy can have become idle since. The recorded pipes stay
++ * alive: the fences that hold them belong to entries still on the freelist. */
++static bool
++heap_clean_retired(struct fd_bo_heap *heap)
++{
++   if (heap->clean_waits > ARRAY_SIZE(heap->clean_wait))
++      return true;
++   for (unsigned i = 0; i < heap->clean_waits; i++) {
++      if (!fd_fence_before(heap->clean_wait[i].pipe->control->fence, heap->clean_wait[i].fence))
++         return true;
++   }
++   return false;
++}
++
++/* Every heap allocation cleans first, and busy entries are passed over rather than ending the scan,
++ * so the freelist holds the suballocations of every submission still on the GPU. Entries the last
++ * clean found busy are judged again only once a fence they wait on can have retired; the others
++ * are judged under one fence_lock acquisition, taken at the first entry that has fences.
++ * sa_release() takes fence_lock itself, so the idle entries are released after it is dropped,
++ * under the heap lock still. */
++static void
+ heap_clean(struct fd_bo_heap *heap, bool idle)
+ {
++   struct list_head idle_bos;
++   bool fenced = false;
++
++   list_inithead(&idle_bos);
+    simple_mtx_lock(&heap->lock);
+-   foreach_bo_safe (bo, &heap->freelist) {
+-      if (idle && !sa_idle(bo))
+-         continue;
+-      sa_release(bo);
++   struct list_head *from = heap->freelist.next;
++   if (idle && heap->clean_tail && !heap_clean_retired(heap))
++      from = heap->clean_tail->next;
++   else
++      heap->clean_waits = 0;
++   list_for_each_entry_from_safe (struct fd_bo, bo, from, &heap->freelist, node) {
++      if (idle && bo->nr_fences) {
++         if (!fenced) {
++            simple_mtx_lock(&fence_lock);
++            fenced = true;
++         }
++         enum fd_bo_state state = fd_bo_state_locked(bo);
++         assert(state != FD_BO_STATE_UNKNOWN);
++         if (state != FD_BO_STATE_IDLE) {
++            heap_clean_note(heap, bo);
++            continue;
++         }
++      }
++      list_del(&bo->node);
++      list_addtail(&bo->node, &idle_bos);
+    }
++   if (fenced)
++      simple_mtx_unlock(&fence_lock);
++   heap->clean_tail = list_is_empty(&heap->freelist) ? NULL : heap->freelist.prev;
++   foreach_bo_safe (bo, &idle_bos)
++      sa_release(bo);
+    simple_mtx_unlock(&heap->lock);
+ }
+ 
+--- a/src/freedreno/drm/freedreno_priv.h
++++ b/src/freedreno/drm/freedreno_priv.h
+@@ -164,6 +164,20 @@
+     * be returned to the free heap.
+     */
+    struct list_head freelist;
++
++   /**
++    * What the last heap_clean() found: every entry of the freelist up to
++    * clean_tail is busy, and stays busy until clean_wait[i].pipe's fence
++    * reaches clean_wait[i].fence for one of the first clean_waits pipes.
++    * clean_waits above ARRAY_SIZE(clean_wait): more pipes than recorded,
++    * so the next clean judges every entry.
++    */
++   struct list_head *clean_tail;
++   unsigned clean_waits;
++   struct {
++      struct fd_pipe *pipe;
++      uint32_t fence;
++   } clean_wait[4];
+ 
+    /**
+     * The backing buffers.  Maximum total heap size is:
+@@ -461,6 +475,8 @@
+    FD_BO_STATE_UNKNOWN,
+ };
+ enum fd_bo_state fd_bo_state(struct fd_bo *bo);
++/* for where @fence_lock is already held: */
++enum fd_bo_state fd_bo_state_locked(struct fd_bo *bo);
+ 
+ void fd_bo_init_common(struct fd_bo *bo, struct fd_device *dev);
+ void fd_bo_fini_fences(struct fd_bo *bo);

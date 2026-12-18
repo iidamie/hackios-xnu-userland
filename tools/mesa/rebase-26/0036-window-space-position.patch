@@ -1,0 +1,111 @@
+--- a/src/gallium/auxiliary/tgsi/tgsi_ureg.c
++++ b/src/gallium/auxiliary/tgsi/tgsi_ureg.c
+@@ -2407,6 +2407,8 @@
+    switch (info->stage) {
+    case MESA_SHADER_VERTEX:
+       ureg_setup_clipdist_info(ureg, info);
++      if (info->vs.window_space_position)
++         ureg_property(ureg, TGSI_PROPERTY_VS_WINDOW_SPACE_POSITION, 1);
+       ureg_set_next_shader_processor(ureg, info->next_stage);
+       break;
+    case MESA_SHADER_TESS_CTRL:
+--- a/src/gallium/drivers/freedreno/freedreno_screen.c
++++ b/src/gallium/drivers/freedreno/freedreno_screen.c
+@@ -466,6 +466,7 @@
+    caps->surface_sample_count = is_a6xx(screen);
+ 
+    caps->depth_clip_disable = is_a3xx(screen) || is_a4xx(screen) || is_a6xx(screen);
++   caps->vs_window_space_position = is_a6xx(screen);
+ 
+    caps->post_depth_coverage =
+    caps->depth_clip_disable_separate =
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_context.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_context.cc
+@@ -167,7 +167,7 @@
+       fd_context_add_map(ctx, FD_DIRTY_BLEND_DUAL,
+                          BIT(FD6_GROUP_PROG_KEY));
+    }
+-   fd_context_add_map(ctx, FD_DIRTY_RASTERIZER, BIT(FD6_GROUP_RASTERIZER));
++   fd_context_add_map(ctx, FD_DIRTY_RASTERIZER | FD_DIRTY_PROG, BIT(FD6_GROUP_RASTERIZER));
+    fd_context_add_map(ctx,
+                       FD_DIRTY_FRAMEBUFFER | FD_DIRTY_RASTERIZER_DISCARD |
+                          FD_DIRTY_PROG | FD_DIRTY_BLEND_DUAL,
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
+@@ -627,7 +627,11 @@
+                               FD6_GROUP_PROG_INTERP);
+          break;
+       case FD6_GROUP_RASTERIZER:
+-         state = fd6_rasterizer_state<CHIP>(ctx, emit->primitive_restart);
++         state = fd6_rasterizer_state<CHIP>(
++            ctx, emit->primitive_restart,
++            prog->vs && prog->vs->shader && prog->vs->shader->nir &&
++            prog->vs->shader->nir->info.stage == MESA_SHADER_VERTEX &&
++            prog->vs->shader->nir->info.vs.window_space_position);
+          fd6_state_add_group(&emit->state, state, FD6_GROUP_RASTERIZER);
+          break;
+       case FD6_GROUP_PROG_FB_RAST:
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_rasterizer.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_rasterizer.cc
+@@ -21,7 +21,7 @@
+ struct fd_ringbuffer *
+ __fd6_setup_rasterizer_stateobj(struct fd_context *ctx,
+                                 const struct pipe_rasterizer_state *cso,
+-                                bool primitive_restart)
++                                bool primitive_restart, bool window_space)
+ {
+    float psize_min, psize_max;
+ 
+@@ -41,11 +41,14 @@
+    fd_crb crb(ctx->pipe, nreg);
+ 
+    crb.add(GRAS_CL_CNTL(CHIP,
+-                 .znear_clip_disable = !cso->depth_clip_near,
+-                 .zfar_clip_disable = !cso->depth_clip_far,
++                 .znear_clip_disable = window_space || !cso->depth_clip_near,
++                 .zfar_clip_disable = window_space || !cso->depth_clip_far,
++                 .clip_disable = window_space,
+                  .z_clamp_enable = cso->depth_clamp || CHIP >= A7XX,
+                  .zero_gb_scale_z = cso->clip_halfz,
+                  .vp_clip_code_ignore = 1,
++                 .vp_xform_disable = window_space,
++                 .persp_division_disable = window_space,
+            )
+    );
+ 
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_rasterizer.h
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_rasterizer.h
+@@ -18,7 +18,7 @@
+ struct fd6_rasterizer_stateobj {
+    struct pipe_rasterizer_state base;
+ 
+-   struct fd_ringbuffer *stateobjs[2];
++   struct fd_ringbuffer *stateobjs[4];
+ };
+ 
+ static inline struct fd6_rasterizer_stateobj *
+@@ -35,19 +35,20 @@
+ struct fd_ringbuffer *
+ __fd6_setup_rasterizer_stateobj(struct fd_context *ctx,
+                                 const struct pipe_rasterizer_state *cso,
+-                                bool primitive_restart);
++                                bool primitive_restart, bool window_space);
+ 
+ template <chip CHIP>
+ static inline struct fd_ringbuffer *
+-fd6_rasterizer_state(struct fd_context *ctx, bool primitive_restart) assert_dt
++fd6_rasterizer_state(struct fd_context *ctx, bool primitive_restart,
++                     bool window_space) assert_dt
+ {
+    struct fd6_rasterizer_stateobj *rasterizer =
+       fd6_rasterizer_stateobj(ctx->rasterizer);
+-   unsigned variant = primitive_restart;
++   unsigned variant = primitive_restart | (window_space ? 2 : 0);
+ 
+    if (unlikely(!rasterizer->stateobjs[variant])) {
+       rasterizer->stateobjs[variant] = __fd6_setup_rasterizer_stateobj<CHIP>(
+-         ctx, ctx->rasterizer, primitive_restart);
++         ctx, ctx->rasterizer, primitive_restart, window_space);
+    }
+ 
+    return rasterizer->stateobjs[variant];

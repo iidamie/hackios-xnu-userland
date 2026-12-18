@@ -1,0 +1,16 @@
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -1257,7 +1257,12 @@
+ ir3_find_output(const struct ir3_shader_variant *so, gl_varying_slot slot)
+ {
++   /* Binning drops varying stores without renumbering later outputs.
++    * Holes have a zero slot (VARYING_SLOT_POS) but no register. A fully
++    * aliased fragment output also has no register, yet still writes its RT.
++    */
+    for (unsigned j = 0; j < so->outputs_count; j++)
+-      if (so->outputs[j].slot == slot)
++      if (so->outputs[j].slot == slot &&
++          (so->outputs[j].regid != INVALID_REG || so->outputs[j].aliased_components))
+          return j;
+
+    /* it seems optional to have a OUT.BCOLOR[n] for each OUT.COLOR[n]

@@ -1,0 +1,74 @@
+Backport ir3 output fixes to Mesa 26.2.5.
+
+Upstream: 8511f446715cc79ccd72bbd1c26471135d774dea
+https://gitlab.freedesktop.org/mesa/mesa/-/commit/8511f446715cc79ccd72bbd1c26471135d774dea
+Upstream: 5a9db0be64e090164930593c6cd13d08ad45123f
+https://gitlab.freedesktop.org/mesa/mesa/-/commit/5a9db0be64e090164930593c6cd13d08ad45123f
+
+Keep relative constants out of alias.rt. Fold fsat only onto floating-point
+cat2/cat3 instructions that support saturation on a6xx+ (excluding sel.f16/f32
+and integer-output cmps.f/cmpv.f).
+
+--- a/src/freedreno/ir3/ir3_alias.c
++++ b/src/freedreno/ir3/ir3_alias.c
+@@ -677,8 +677,9 @@
+       unsigned rt = output->slot - FRAG_RESULT_DATA0;
+ 
+       foreach_src_n (comp_src, comp, src_instr) {
+-         if (!(comp_src->flags & (IR3_REG_IMMED | IR3_REG_CONST))) {
+-            /* Only const and immediate values can be aliased. */
++         if (!(comp_src->flags & (IR3_REG_IMMED | IR3_REG_CONST)) ||
++             (comp_src->flags & IR3_REG_RELATIV)) {
++            /* Only (non-relative) const and immediate values can be aliased. */
+             continue;
+          }
+ 
+--- a/src/freedreno/ir3/instr-a3xx.h
++++ b/src/freedreno/ir3/instr-a3xx.h
+@@ -609,30 +609,6 @@
+ } cat6_desc_mode_t;
+ 
+ static inline bool
+-is_sat_compatible(opc_t opc)
+-{
+-   /* On a6xx saturation doesn't work on cat4 */
+-   if (opc_cat(opc) != 2 && opc_cat(opc) != 3)
+-      return false;
+-
+-   switch (opc) {
+-   /* On a3xx and a6xx saturation doesn't work on bary.f/flat.b */
+-   case OPC_BARY_F:
+-   case OPC_FLAT_B:
+-   /* On a6xx saturation doesn't work on sel.* */
+-   case OPC_SEL_B16:
+-   case OPC_SEL_B32:
+-   case OPC_SEL_S16:
+-   case OPC_SEL_S32:
+-   case OPC_SEL_F16:
+-   case OPC_SEL_F32:
+-      return false;
+-   default:
+-      return true;
+-   }
+-}
+-
+-static inline bool
+ is_mad(opc_t opc)
+ {
+    switch (opc) {
+@@ -830,6 +806,15 @@
+ }
+ 
+ static inline bool
++is_sat_compatible(opc_t opc)
++{
++   /* On a6xx+ saturation doesn't work on cat4, sel.*, or integer-output compares */
++   if (opc == OPC_CMPS_F || opc == OPC_CMPV_F)
++      return false;
++   return is_cat2_float(opc) || opc == OPC_MAD_F16 || opc == OPC_MAD_F32;
++}
++
++static inline bool
+ is_cat3_alt(opc_t opc)
+ {
+    switch (opc) {

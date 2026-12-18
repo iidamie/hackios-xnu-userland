@@ -1,0 +1,16 @@
+From iola1999/hackios-xnu-userland 160f7819643b0265fefa1748706832e7d50c3818
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -1090,6 +1090,12 @@
+                        create_immed_shared_rpt(b, dst_sz, 31, use_shared), 0,
+                        dst, 0),
+          0, src[0], 0, dst, 0);
++      break;
++   case nir_op_uclz:
++      dst = ir3_CLZ_B_rpt(b, dst_sz, src[0], 0);
++      dst = ir3_SEL_B32_rpt(
++         b, dst_sz, dst, 0, src[0], 0,
++         create_immed_shared_rpt(b, dst_sz, 32, use_shared), 0);
+       break;
+    case nir_op_find_lsb:
+       dst = ir3_BFREV_B_rpt(b, dst_sz, src[0], 0);

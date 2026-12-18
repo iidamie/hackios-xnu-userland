@@ -1,0 +1,16 @@
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -1389,7 +1389,12 @@
+         GPUId(chip_id=0x44050001, name="Adreno (TM) 830"), # KGSL
+     ], A6xxGPUInfo(
+         CHIP.A8XX,
+-        [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen1],
++        [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen1,
++         # Darwin on annibale: with early preambles, gallium draws whose fragment shader
++         # reads the framebuffer through the bindless fb-read descriptors hang the GPU
++         # (CP done, HLSQ busy) on this part; they finish without them
++         # (docs/progress/2026-10-30-ios26-usable-desktop.md section 4.3).
++         GPUProps(has_early_preamble = False)],
+         num_ccu = 6,
+         num_slices = 3,
+         tile_align_w = 96,

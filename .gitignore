@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.rej
+*.orig
+/out/
+/build/

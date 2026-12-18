@@ -1,0 +1,116 @@
+--- a/src/freedreno/drm/freedreno_bo.c
++++ b/src/freedreno/drm/freedreno_bo.c
+@@ -8,6 +8,7 @@
+ 
+ #include "util/os_mman.h"
+ #include "util/os_time.h"
++#include <errno.h>
+ #include <unistd.h>
+ #include <mach/mach.h>
+ #include <pthread.h>
+@@ -239,6 +240,28 @@
+    return bo;
+ }
+ 
++#ifdef __APPLE__
++/* Every program here is in the GPU's one address space (AnnibaleGPU's gemInfo), so the BOs this
++ * one keeps cached take room that an allocation of any program may need. When the kernel refuses
++ * an allocation they all go back, and the caller asks once more, as amdgpu's winsys cleans its
++ * buffer caches and retries after a failed create; the kernel meanwhile reclaims what it keeps
++ * for every program (AnnibaleGPUMemory.inc, reclaimSpace). A cache's time is 0 only before its
++ * first BO and after a cleanup at time 0, so cleanup at time 0 lets every cached BO go. */
++static unsigned
++bo_caches_purge(struct fd_device *dev, uint32_t size)
++{
++   unsigned purged = fd_bo_cache_cleanup(&dev->bo_cache, 0) +
++                     fd_bo_cache_cleanup(&dev->ring_cache, 0);
++
++   if (purged && size)
++      printf("fd bo purge: %u cached BOs given back after the kernel refused a BO of %u bytes\n", purged, size);
++   else if (purged)
++      printf("fd bo purge: %u cached BOs given back after the kernel refused an IOSurface\n", purged);
++   fflush(stdout);
++   return purged;
++}
++#endif
++
+ static struct fd_bo *
+ bo_new(struct fd_device *dev, uint32_t size, uint32_t flags,
+        struct fd_bo_cache *cache)
+@@ -293,6 +316,10 @@
+              (unsigned long long)took, (unsigned long long)tid);
+       fflush(stdout);
+    }
++#ifdef __APPLE__
++   if (!bo && bo_caches_purge(dev, size))
++      bo = dev->funcs->bo_new(dev, size, flags);
++#endif
+    if (!bo) {
+       uint64_t tid = 0;
+ 
+@@ -391,12 +418,26 @@
+    int size;
+    uint32_t handle;
+    struct fd_bo *bo;
++
++#ifdef __APPLE__
++   bool purged = false;
++#endif
+ 
+ restart:
+    simple_mtx_lock(&table_lock);
+    handle = dev->funcs->handle_from_dmabuf(dev, fd);
+    if (!handle) {
++#ifdef __APPLE__
++      /* no room, handles or memory for the surface's pages: as bo_new() does */
++      bool shortage = errno == ENOSPC || errno == EMFILE || errno == ENOMEM;
++#endif
+       simple_mtx_unlock(&table_lock);
++#ifdef __APPLE__
++      if (shortage && !purged && bo_caches_purge(dev, 0)) {
++         purged = true;
++         goto restart;
++      }
++#endif
+       return NULL;
+    }
+ 
+--- a/src/freedreno/drm/freedreno_bo_cache.c
++++ b/src/freedreno/drm/freedreno_bo_cache.c
+@@ -143,14 +143,14 @@
+    }
+ }
+ 
+-/* Frees older cached buffers.  Called under table_lock */
+-void
++/* Frees older cached buffers, and says how many.  Called under table_lock */
++unsigned
+ fd_bo_cache_cleanup(struct fd_bo_cache *cache, time_t time)
+ {
+    int i, cnt = 0;
+ 
+    if (cache->time == time)
+-      return;
++      return 0;
+ 
+    struct list_head freelist;
+ 
+@@ -200,6 +200,7 @@
+    }
+ 
+    cache->time = time;
++   return cnt;
+ }
+ 
+ static struct fd_bo_bucket *
+--- a/src/freedreno/drm/freedreno_priv.h
++++ b/src/freedreno/drm/freedreno_priv.h
+@@ -298,7 +298,7 @@
+ 
+ 
+ void fd_bo_cache_init(struct fd_bo_cache *cache, int coarse, const char *name);
+-void fd_bo_cache_cleanup(struct fd_bo_cache *cache, time_t time);
++unsigned fd_bo_cache_cleanup(struct fd_bo_cache *cache, time_t time);
+ struct fd_bo *fd_bo_cache_alloc(struct fd_bo_cache *cache, uint32_t *size,
+                                 uint32_t flags);
+ int fd_bo_cache_free(struct fd_bo_cache *cache, struct fd_bo *bo);
