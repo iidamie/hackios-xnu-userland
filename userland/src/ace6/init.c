@@ -14,6 +14,7 @@
  * commands.
  */
 #include "mini.h"
+#include "RetiredTemp.inc"
 #if defined(ACE6_SHADER_CACHE) /* Ace 6 profile */
 #include "ShaderCacheInit.inc"
 #endif /* Ace 6 profile */
@@ -1537,6 +1538,7 @@ restore_var(void)
 
 	if (var_is_apfs && stat(VAR_APFS_MOVED, &st) == 0) {
 		printf("\n-- the data volume: on the flash (APFS), as the last boot left it --\n");
+		ace6_reclaim_retired_temp(st.st_dev);
 		/*
 		 * ...but for MobileGestalt's cache of its answers, which it makes again when it is missing: the store never
 		 * kept it (var_store.c's SKIP), since here the hardware is what the boot-args say it is -- a boot with cam=5
