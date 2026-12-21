@@ -790,6 +790,7 @@ struct rwa_texture *rwa_texture_from_buffer(struct rwa_device *device,
 					    unsigned row_bytes, char *why, size_t why_size);
 void rwa_buffer_textures_refresh(struct rwa_device *device);
 void rwa_buffer_textures_writeback(struct rwa_device *device);
+int rwa_buffer_textures_writeback_checked(struct rwa_device *device, char *why, size_t why_size);
 
 /* A second texture over the same resource: Metal's -newTextureViewWithPixelFormat: and the
  * level range of -newTextureViewWithPixelFormat:textureType:levels:slices:. The view covers

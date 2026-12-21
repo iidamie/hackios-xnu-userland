@@ -871,23 +871,36 @@ rwa_buffer_textures_refresh(struct rwa_device *device)
    buffer_textures_release(pins, n, stack);
 }
 
+int
+rwa_buffer_textures_writeback_checked(struct rwa_device *device, char *why, size_t why_size)
+{
+   if (!device || __atomic_load_n(&device->written_buffer_textures, __ATOMIC_ACQUIRE) == 0)
+      return 0;
+   RWA_LOCKED;
+   if (__atomic_load_n(&device->written_buffer_textures, __ATOMIC_RELAXED) == 0)
+      return 0;
+   struct rwa_btex_pin stack[32], *pins = NULL;
+   unsigned n = buffer_textures_collect(device, NULL, true, stack, ARRAY_SIZE(stack), &pins);
+   int result = 0;
+   for (unsigned i = 0; i < n; i++) {
+      if (pins[i].b->source && pins[i].b->written) {
+         if (buffer_texture_download(pins[i].b, why, why_size) != 0)
+            result = -1;
+      }
+   }
+   buffer_textures_release(pins, n, stack);
+   if (result == 0 && __atomic_load_n(&device->written_buffer_textures, __ATOMIC_ACQUIRE)) {
+      say(why, why_size, "buffer texture writeback left outstanding copies");
+      result = -1;
+   }
+   return result;
+}
+
 void
 rwa_buffer_textures_writeback(struct rwa_device *device)
 {
-   if (!device || __atomic_load_n(&device->written_buffer_textures, __ATOMIC_ACQUIRE) == 0)
-      return;
-   RWA_LOCKED;
-   if (__atomic_load_n(&device->written_buffer_textures, __ATOMIC_RELAXED) == 0)
-      return;
-   struct rwa_btex_pin stack[32], *pins = NULL;
-   unsigned n = buffer_textures_collect(device, NULL, true, stack, ARRAY_SIZE(stack), &pins);
-   for (unsigned i = 0; i < n; i++) {
-      char why[256] = { 0 };
-
-      if (pins[i].b->source && pins[i].b->written)
-         (void)buffer_texture_download(pins[i].b, why, sizeof(why));
-   }
-   buffer_textures_release(pins, n, stack);
+   char why[256] = { 0 };
+   (void)rwa_buffer_textures_writeback_checked(device, why, sizeof(why));
 }
 
 static bool

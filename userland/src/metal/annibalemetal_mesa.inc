@@ -21,6 +21,7 @@ static struct {
 	__typeof__(&rwa_texture_from_buffer) texture_from_buffer;
 	__typeof__(&rwa_buffer_textures_refresh) buffer_textures_refresh;
 	__typeof__(&rwa_buffer_textures_writeback) buffer_textures_writeback;
+	__typeof__(&rwa_buffer_textures_writeback_checked) buffer_textures_writeback_checked;
 	__typeof__(&rwa_texture_view) texture_view;
 	__typeof__(&rwa_texture_set_swizzle) texture_set_swizzle;
 	void (*texture_set_view_slices)(struct rwa_texture *, unsigned, unsigned, unsigned);
@@ -140,6 +141,8 @@ mesa_available(void)
 	*(void **)&mesa.buffer_textures_refresh = dlsym(mesa.handle, "rwa_buffer_textures_refresh");
 	*(void **)&mesa.buffer_textures_writeback = dlsym(mesa.handle,
 							  "rwa_buffer_textures_writeback");
+	*(void **)&mesa.buffer_textures_writeback_checked = dlsym(mesa.handle,
+							  "rwa_buffer_textures_writeback_checked");
 	*(void **)&mesa.texture_combine_yuv = dlsym(mesa.handle, "rwa_texture_combine_yuv");
 	*(void **)&mesa.texture_combine_rgb2p = dlsym(mesa.handle, "rwa_texture_combine_rgb2p");
 	*(void **)&mesa.texture_rgb2p_pass = dlsym(mesa.handle, "rwa_texture_rgb2p_pass");

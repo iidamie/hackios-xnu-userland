@@ -335,7 +335,9 @@ rw_work_time(int kind, uint64_t began)
 	/* what IOGPUMetalCommandBuffer sends to super, retained references and no debug mode.
 	 * THIS CALL BLOCKS when the queue's semaphore is empty -- see the long note above
 	 * AnnibaleMetalCommandQueue -- so by the time it returns, a slot is held and owed. */
+	uint64_t slot_began = mach_absolute_time();
 	self = [super initWithQueue:queue retainedReferences:YES synchronousDebugMode:NO];
+	rw_log_slow_wait("queue_init", slot_began, mach_absolute_time());
 	if (self == nil) {
 		return nil;
 	}

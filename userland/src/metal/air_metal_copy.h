@@ -71,6 +71,7 @@ struct rwa_texture *rwa_texture_from_buffer(struct rwa_device *device,
                                             unsigned row_bytes, char *why, size_t why_size);
 void rwa_buffer_textures_refresh(struct rwa_device *device);
 void rwa_buffer_textures_writeback(struct rwa_device *device);
+int rwa_buffer_textures_writeback_checked(struct rwa_device *device, char *why, size_t why_size);
 
 /* A w x h nearest-texel sample of the first level as 8-bit RGBA, clamped; -1 for a depth,
  * stencil, multisample or compressed texture. Waits for the work that writes the texture. */

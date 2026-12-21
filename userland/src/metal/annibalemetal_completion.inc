@@ -356,7 +356,10 @@ static void *rw_completion_main(void *unused);
 	if (fence != NULL) {
 		mesa.fence_release(device, fence);
 	}
-	if (!_failed && mesa.buffer_textures_writeback != NULL) {
+	/* The submitter has already checked its copy-backed writes. A second
+	 * device-wide pass on this thread could drain a newer command buffer. */
+	if (!_failed && mesa.buffer_textures_writeback != NULL &&
+	    (mesa.buffer_textures_writeback_checked == NULL || mesa.flush == NULL)) {
 		uint64_t writeback_began = rw_now_us();
 
 		mesa.buffer_textures_writeback(device);
@@ -367,7 +370,7 @@ static void *rw_completion_main(void *unused);
 	 * texel -- written-vs-unwritten separates "the fusion read an empty input" from
 	 * "the fusion read a populated input and still wrote zeros". */
 	static unsigned probe_budget;
-	if (!wait_failed && probe_budget < 128) {
+	if (!_failed && probe_budget < 128) {
 		for (AnnibaleMetalWork *work in _work) {
 			if (work->pipeline == nil || work->textureCount == 0)
 				continue;
@@ -419,7 +422,7 @@ static void *rw_completion_main(void *unused);
 	Class bufferClass = [AnnibaleMetalBuffer class];
 	for (AnnibaleMetalWork *work in _work)
 		rw_work_buffer_uses(work, bufferClass, false);
-	if (!wait_failed) {
+	if (!_failed) {
 		for (AnnibaleMetalWork *work in _work) {
 			if (work->copyKind == RW_COPY_SIGNAL_EVENT &&
 			    [work->sharedEvent respondsToSelector:@selector(setSignaledValue:)]) {
@@ -437,7 +440,7 @@ static void *rw_completion_main(void *unused);
 		id owner = [_queue device];
 		for (unsigned i = 0; i < rw_surface_writes_capacity; i++) {
 			if (rw_surface_writes[i].surface != NULL && rw_surface_writes[i].device == owner &&
-			    rw_surface_writes[i].commit <= commit) {
+			    rw_surface_writes[i].commit == commit) {
 				rw_surface_writes[i].completed = true;
 			}
 		}
@@ -492,10 +495,14 @@ static void *rw_completion_main(void *unused);
 		pthread_mutex_unlock(&rw_completion_lock);
 		return NO;
 	}
+	uint64_t began = 0;
 	while (__atomic_load_n(&_phase, __ATOMIC_ACQUIRE) < RW_CB_PHASE_FINISHED) {
+		if (!began) began = mach_absolute_time();
 		pthread_cond_wait(&rw_completion_done, &rw_completion_lock);
 	}
+	uint64_t ended = began ? mach_absolute_time() : 0;
 	pthread_mutex_unlock(&rw_completion_lock);
+	if (began) rw_log_slow_wait("completion", began, ended);
 	return YES;
 }
 

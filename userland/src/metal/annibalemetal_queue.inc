@@ -95,6 +95,8 @@ annibale_completion_ivar(void)
 	 * lied to, and -setCompletionQueue: explains the third below. */
 	NSUInteger _gpuPriority, _backgroundGPUPriority;
 	dispatch_queue_t _completionQueue;   /* only used when Apple's own ivar is missing */
+	dispatch_queue_t _deferredQueue;
+	unsigned _deferredCommits;
 }
 
 - (instancetype)initWithAnnibaleDevice:(AnnibaleMetalDevice *)device descriptor:(id)descriptor
@@ -120,6 +122,27 @@ annibale_completion_ivar(void)
 }
 
 - (id)device { return _owner; }
+
+/* Admission and dispatch are serialized by rw_commit_lock. The worker keeps
+ * this queue gated until the deferred submission has returned from commit. */
+- (BOOL)annibaleHasDeferredCommits
+{
+	return __atomic_load_n(&_deferredCommits, __ATOMIC_ACQUIRE) != 0;
+}
+
+- (void)annibaleDeferCommit:(dispatch_block_t)commit
+{
+	if (_deferredQueue == nil) {
+		_deferredQueue = dispatch_queue_create("annibale.metal.eventwait", DISPATCH_QUEUE_SERIAL);
+	}
+	__atomic_add_fetch(&_deferredCommits, 1, __ATOMIC_ACQ_REL);
+	dispatch_async(_deferredQueue, ^{
+		@autoreleasepool {
+			commit();
+			__atomic_sub_fetch(&_deferredCommits, 1, __ATOMIC_ACQ_REL);
+		}
+	});
+}
 
 /* What the queue itself thinks, for a test that wants the number rather than the
  * inference: how many command buffers of this queue still hold one of those slots. */
@@ -279,6 +302,7 @@ annibale_completion_ivar(void)
 	 * -[_MTLCommandQueue dealloc], and releasing it twice would be worse than leaking
 	 * one dispatch queue in the Metal where that dealloc does not. */
 	[_completionQueue release];
+	[_deferredQueue release];
 	[super dealloc];
 }
 

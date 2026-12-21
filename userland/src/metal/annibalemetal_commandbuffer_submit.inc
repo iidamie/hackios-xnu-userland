@@ -310,99 +310,78 @@ rw_yield_adopt(struct rwa_device *device)
 	rw_yield_fence_device = fence != NULL ? device : NULL;
 }
 
-- (void)commit
+/* A signal recorded before this wait is handled within the command buffer. */
+static bool
+rw_external_event_wait(NSArray *work, NSUInteger index)
+{
+	AnnibaleMetalWork *wait = [work objectAtIndex:index];
+	if (wait->copyKind != RW_COPY_WAIT_EVENT ||
+	    ![wait->sharedEvent respondsToSelector:@selector(signaledValue)] ||
+	    [(id<AnnibaleSharedEventSPI>)wait->sharedEvent signaledValue] >= wait->sharedEventValue) {
+		return false;
+	}
+	for (NSUInteger i = 0; i < index; i++) {
+		AnnibaleMetalWork *signal = [work objectAtIndex:i];
+		if (signal->copyKind == RW_COPY_SIGNAL_EVENT && signal->sharedEvent == wait->sharedEvent &&
+		    signal->sharedEventValue >= wait->sharedEventValue) {
+			return false;
+		}
+	}
+	return true;
+}
+
+- (void)annibaleCommitDeferred:(BOOL)deferred
 {
 	char why[512] = { 0 };
 	uint64_t started = mach_absolute_time();
 	uint64_t refresh_us = 0, encode_us = 0, flush_us = 0;
 	struct rwa_fence *submission_fence = NULL;
-	static dispatch_queue_t defer_q;
-	static dispatch_once_t defer_once;
-	static unsigned defer_pending;
-	static _Thread_local BOOL on_defer_q;
+	BOOL event_failed = NO, event_pending = NO;
 
-	if (!on_defer_q && __atomic_load_n(&_phase, __ATOMIC_ACQUIRE) == RW_CB_PHASE_RECORDING) {
-		BOOL needs_defer = __atomic_load_n(&defer_pending, __ATOMIC_ACQUIRE) != 0;
-		for (NSUInteger i = 0; !needs_defer && i < [_work count]; i++) {
-			AnnibaleMetalWork *w = [_work objectAtIndex:i];
-			if (w->copyKind != RW_COPY_WAIT_EVENT ||
-			    ![w->sharedEvent respondsToSelector:@selector(signaledValue)] ||
-			    [(id<AnnibaleSharedEventSPI>)w->sharedEvent signaledValue] >= w->sharedEventValue) {
-				continue;
-			}
-			BOOL signaled_earlier = NO;
-			for (NSUInteger j = 0; j < i; j++) {
-				AnnibaleMetalWork *prev = [_work objectAtIndex:j];
-				if (prev->copyKind == RW_COPY_SIGNAL_EVENT &&
-				    prev->sharedEvent == w->sharedEvent &&
-				    prev->sharedEventValue >= w->sharedEventValue) {
-					signaled_earlier = YES;
-					break;
-				}
-			}
-			if (!signaled_earlier) {
-				needs_defer = YES;
-			}
-		}
-		if (needs_defer) {
-			pthread_mutex_lock(&rw_commit_lock);
-			if (__atomic_load_n(&_phase, __ATOMIC_ACQUIRE) != RW_CB_PHASE_RECORDING) {
-				pthread_mutex_unlock(&rw_commit_lock);
-				return;
-			}
-			/* Publish ownership before returning from a deferred commit. */
-			Class bufferClass = [AnnibaleMetalBuffer class];
-			for (AnnibaleMetalWork *work in _work)
-				rw_work_buffer_uses(work, bufferClass, true);
-			__atomic_store_n(&_status, RW_CB_COMMITTED, __ATOMIC_RELEASE);
-			__atomic_store_n(&_phase, RW_CB_PHASE_COMMITTED, __ATOMIC_RELEASE);
-			[self annibaleReturnSlot];
-			__atomic_add_fetch(&defer_pending, 1, __ATOMIC_ACQ_REL);
-			pthread_mutex_unlock(&rw_commit_lock);
-			dispatch_once(&defer_once, ^{
-				defer_q = dispatch_queue_create("annibale.metal.eventwait", DISPATCH_QUEUE_SERIAL);
-			});
-			AnnibaleMetalCommandBuffer *retained = [self retain];
-			dispatch_async(defer_q, ^{
-				@autoreleasepool {
-					on_defer_q = YES;
-					[retained commit];
-					on_defer_q = NO;
-					__atomic_sub_fetch(&defer_pending, 1, __ATOMIC_ACQ_REL);
-					[retained release];
-				}
-			});
-			return;
-		}
-	}
-	if (on_defer_q) {
+	if (deferred) {
 		for (NSUInteger i = 0; i < [_work count]; i++) {
-			AnnibaleMetalWork *w = [_work objectAtIndex:i];
-			if (w->copyKind != RW_COPY_WAIT_EVENT ||
-			    ![w->sharedEvent respondsToSelector:@selector(waitUntilSignaledValue:timeoutMS:)]) {
-				continue;
+			if (!rw_external_event_wait(_work, i)) continue;
+			AnnibaleMetalWork *work = [_work objectAtIndex:i];
+			id<AnnibaleSharedEventSPI> event = work->sharedEvent;
+			if (![event respondsToSelector:@selector(waitUntilSignaledValue:timeoutMS:)] ||
+			    ![event waitUntilSignaledValue:work->sharedEventValue timeoutMS:5000]) {
+				event_failed = YES;
+				break;
 			}
-			BOOL signaled_earlier = NO;
-			for (NSUInteger j = 0; j < i; j++) {
-				AnnibaleMetalWork *prev = [_work objectAtIndex:j];
-				if (prev->copyKind == RW_COPY_SIGNAL_EVENT &&
-				    prev->sharedEvent == w->sharedEvent &&
-				    prev->sharedEventValue >= w->sharedEventValue) {
-					signaled_earlier = YES;
-					break;
-				}
-			}
-			if (!signaled_earlier) {
-				[(id<AnnibaleSharedEventSPI>)w->sharedEvent
-				    waitUntilSignaledValue:w->sharedEventValue timeoutMS:5000];
-			}
+		}
+	} else if (__atomic_load_n(&_phase, __ATOMIC_ACQUIRE) == RW_CB_PHASE_RECORDING) {
+		for (NSUInteger i = 0; !event_pending && i < [_work count]; i++) {
+			event_pending = rw_external_event_wait(_work, i);
 		}
 	}
 
+	uint64_t lock_began = mach_absolute_time();
 	pthread_mutex_lock(&rw_commit_lock);
+	uint64_t lock_acquired = mach_absolute_time();
 	if (__atomic_load_n(&_phase, __ATOMIC_ACQUIRE) !=
-	    (on_defer_q ? RW_CB_PHASE_COMMITTED : RW_CB_PHASE_RECORDING)) {
+	    (deferred ? RW_CB_PHASE_COMMITTED : RW_CB_PHASE_RECORDING)) {
 		pthread_mutex_unlock(&rw_commit_lock);
+		return;
+	}
+	if (!deferred && (event_pending || [_queue annibaleHasDeferredCommits])) {
+		Class bufferClass = [AnnibaleMetalBuffer class];
+		for (AnnibaleMetalWork *work in _work)
+			rw_work_buffer_uses(work, bufferClass, true);
+		__atomic_store_n(&_status, RW_CB_COMMITTED, __ATOMIC_RELEASE);
+		__atomic_store_n(&_phase, RW_CB_PHASE_COMMITTED, __ATOMIC_RELEASE);
+		[self annibaleReturnSlot];
+		[_queue annibaleDeferCommit:^{ [self annibaleCommitDeferred:YES]; }];
+		pthread_mutex_unlock(&rw_commit_lock);
+		rw_log_slow_wait("commit_lock", lock_began, lock_acquired);
+		return;
+	}
+	if (event_failed) {
+		/* No GPU work or surface writes were published for this buffer. */
+		unsigned failed_commit = ++commit_count;
+		[self failWith:"Metal shared event wait did not reach the requested value"];
+		pthread_mutex_unlock(&rw_commit_lock);
+		rw_log_slow_wait("commit_lock", lock_began, lock_acquired);
+		[self annibaleCompleteLater:failed_commit fence:NULL];
 		return;
 	}
 	__atomic_add_fetch(&hb_commit, 1, __ATOMIC_RELAXED);
@@ -424,7 +403,7 @@ rw_yield_adopt(struct rwa_device *device)
 	for (AnnibaleMetalWork *mark in _work) {
 		uint32_t fragment_writes = 0, vertex_writes = 0;
 
-		if (!on_defer_q)
+		if (!deferred)
 			rw_work_buffer_uses(mark, bufferClass, true);
 		if (mark->render != nil) {
 			fragment_writes = [mark->render textureWriteMaskForFragmentStage];
@@ -838,7 +817,11 @@ done:
 		 * command buffer read the old bytes and the photograph came out dark green
 		 * (kernel-12377-lens2-w26; waiting for each command buffer, w28, was right). Returns at
 		 * once when no such texture was written; otherwise the download waits for the GPU. */
-		if (mesa.buffer_textures_writeback != NULL) {
+		if (mesa.buffer_textures_writeback_checked != NULL) {
+			char writeback[256] = { 0 };
+			if (mesa.buffer_textures_writeback_checked(yield_device, writeback, sizeof(writeback)) != 0)
+				[self failWith:writeback[0] ? writeback : "buffer texture writeback failed"];
+		} else if (mesa.buffer_textures_writeback != NULL) {
 			mesa.buffer_textures_writeback([[_queue device] mesaDevice]);
 		}
 		commit_phase = 0;
@@ -898,6 +881,7 @@ done:
 	/* The handlers run outside the lock: one that waits for another thread's commit would
 	 * otherwise wait for ever. */
 	pthread_mutex_unlock(&rw_commit_lock);
+	rw_log_slow_wait("commit_lock", lock_began, lock_acquired);
 	/* and only then the handlers, so that a handler which makes the next command buffer
 	 * is not waiting for a slot this one still holds (annibalemetal_completion.inc) */
 	[self annibaleCompleteLater:this_commit fence:submission_fence];
@@ -920,4 +904,9 @@ done:
 			         (unsigned long long)(yield_waited_us / 1000));
 		}
 	}
+}
+
+- (void)commit
+{
+	[self annibaleCommitDeferred:NO];
 }

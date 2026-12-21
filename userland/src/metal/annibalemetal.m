@@ -989,6 +989,8 @@ struct gem_close { uint32_t handle, pad; };
 
 @interface AnnibaleMetalCommandQueue : _MTLCommandQueue
 - (instancetype)initWithAnnibaleDevice:(AnnibaleMetalDevice *)device descriptor:(id)descriptor;
+- (BOOL)annibaleHasDeferredCommits;
+- (void)annibaleDeferCommit:(dispatch_block_t)commit;
 @end
 
 @interface AnnibaleMetalCommandBuffer : _MTLCommandBuffer

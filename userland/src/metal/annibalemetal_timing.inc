@@ -14,6 +14,7 @@ static struct {
 	uint64_t commits, completions, completed, errors;
 	struct rw_timing_phase encode, refresh, flush, queue, fence, writeback, total;
 	unsigned slow_lines;
+	unsigned slow_waits;
 } rw_timing;
 
 /* The caller holds rw_timing_lock. */
@@ -32,6 +33,24 @@ rw_timing_slow_wanted(bool slow)
 	}
 	rw_timing.slow_lines++;
 	return true;
+}
+
+/* Identify the sleeping thread in the kernel producer timeline. Only waits
+ * longer than one refresh interval at 120 Hz take the timing mutex. */
+static void
+rw_log_slow_wait(const char *kind, uint64_t begin, uint64_t end)
+{
+	uint64_t us = rw_ticks_us(end - begin);
+	if (us <= RW_TIMING_FRAME_US) return;
+	pthread_mutex_lock(&rw_timing_lock);
+	bool say = rw_timing.slow_waits < RW_TIMING_SLOW_LINES;
+	if (say) rw_timing.slow_waits++;
+	pthread_mutex_unlock(&rw_timing_lock);
+	uint64_t tid;
+	if (say && pthread_threadid_np(NULL, &tid) == 0) {
+		rw_print("tl: metal-wait %s tid %llu duration %llu end %llu\n",
+		    kind, (unsigned long long)tid, (unsigned long long)us, (unsigned long long)rw_ticks_us(end));
+	}
 }
 
 static void
