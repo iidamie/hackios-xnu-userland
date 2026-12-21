@@ -770,6 +770,10 @@ struct rwa_draw {
 	unsigned pass_opengl_mode_enabled;
 	unsigned point_coord_yflip_enabled;
 	float alpha_test_reference;
+	/* Dynamic MTLRenderCommandEncoder rasterizer state. Zero initialization matches the
+	 * Metal encoder defaults. Appended so existing draw fields keep their ABI offsets. */
+	unsigned cull_mode, front_facing_winding, triangle_fill_mode;
+	float depth_bias, depth_bias_slope_scale, depth_bias_clamp;
 };
 
 int rwa_render_clear(struct rwa_device *, const struct rwa_draw *, char *, size_t);

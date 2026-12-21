@@ -385,6 +385,8 @@ rw_g31_trace_draw(AnnibaleMetalRenderPipeline *pipeline, id const *color, unsign
 	BOOL _passOpenGLModeEnabled;
 	BOOL _pointCoordYFlipEnabled;
 	float _alphaTestReference;
+	unsigned _cullMode, _frontFacingWinding, _triangleFillMode;
+	float _depthBias, _depthBiasSlopeScale, _depthBiasClamp;
 	id _vertexBuffers[RW_MAX_BUFFERS];
 	NSUInteger _vertexBufferOffsets[RW_MAX_BUFFERS];
 	id _fragmentBuffers[RW_MAX_BUFFERS];
@@ -647,9 +649,9 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 	_scissorRect[3] = (unsigned)rect.height;
 	_hasScissorRect = YES;
 }
-- (void)setCullMode:(NSUInteger)mode                  { (void)mode; }
-- (void)setFrontFacingWinding:(NSUInteger)winding     { (void)winding; }
-- (void)setTriangleFillMode:(NSUInteger)mode          { (void)mode; }
+- (void)setCullMode:(NSUInteger)mode                  { _cullMode = (unsigned)mode; }
+- (void)setFrontFacingWinding:(NSUInteger)winding     { _frontFacingWinding = (unsigned)winding; }
+- (void)setTriangleFillMode:(NSUInteger)mode          { _triangleFillMode = (unsigned)mode; }
 
 /* The depth/stencil state, recorded like the pipeline state: nothing runs at encode time,
  * so what a draw tests against is whatever was bound when that draw was encoded. A state
@@ -832,6 +834,12 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 	work->passOpenGLModeEnabled = _passOpenGLModeEnabled;
 	work->pointCoordYFlipEnabled = _pointCoordYFlipEnabled;
 	work->alphaTestReference = _alphaTestReference;
+	work->cullMode = _cullMode;
+	work->frontFacingWinding = _frontFacingWinding;
+	work->triangleFillMode = _triangleFillMode;
+	work->depthBias = _depthBias;
+	work->depthBiasSlopeScale = _depthBiasSlopeScale;
+	work->depthBiasClamp = _depthBiasClamp;
 	work->primitive = (unsigned)primitive;
 	work->vertexStart = (unsigned)start;
 	work->vertexCount = (unsigned)count;
@@ -1161,7 +1169,9 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 }
 - (void)setDepthBias:(float)bias slopeScale:(float)scale clamp:(float)clamp
 {
-	(void)bias; (void)scale; (void)clamp;
+	_depthBias = bias;
+	_depthBiasSlopeScale = scale;
+	_depthBiasClamp = clamp;
 }
 /* The stencil reference, which Metal keeps on the encoder and not in the state object, so
  * it is recorded with the draw like the clear colour. */

@@ -837,6 +837,7 @@ rwa_texture_generate_mipmaps(struct rwa_texture *texture, char *why, size_t why_
 #include "air_metal_vertex_cache.inc"
 #include "air_metal_offsets.inc"
 #include "air_metal_alpha.inc"
+#include "air_metal_rast.inc"
 #include "air_metal_render_create.inc"
 #include "air_metal_render_draw.inc"
 #include "air_metal_copy.inc"

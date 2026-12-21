@@ -632,9 +632,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * while freedreno's batch_draw_tracking reads pfb->zsbuf.texture whenever the bound
     * state enables either test (MapKit's snapshot service crashed on that NULL).
     */
-   bool provoking_last = draw->provoking_vertex_mode == 1;
-   unsigned pass_gl = draw->pass_opengl_mode_enabled ? 1 : 0;
-   void *rast = render->rast[pass_gl][provoking_last ? 1 : 0][clip_enabled ? 1 : 0];
+   void *rast = rast_state_for_draw(render, draw, clip_enabled, why, why_size);
+   if (!rast)
+      return -1;
    void *depth_cso = alpha_state_for_draw(render, draw, why, why_size);
    if (!depth_cso)
       return -1;

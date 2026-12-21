@@ -333,6 +333,25 @@
 
 #include "annibalemetal_state.inc"
 
+static uint32_t
+rw_texture_write_mask(const struct rwa_compute_reflection *reflection)
+{
+	uint32_t mask = 0;
+
+	if (reflection == NULL) {
+		return 0;
+	}
+	for (unsigned i = 0; i < reflection->argument_count; i++) {
+		const struct rwa_reflection_argument *argument = &reflection->arguments[i];
+
+		if (argument->active && argument->type == MTLBindingTypeTexture &&
+		    argument->access != MTLBindingAccessReadOnly && argument->index < RW_MAX_BUFFERS) {
+			mask |= 1u << argument->index;
+		}
+	}
+	return mask;
+}
+
 @implementation AnnibaleMetalComputePipeline
 
 - (instancetype)initWithAnnibaleDevice:(AnnibaleMetalDevice *)device
@@ -352,6 +371,18 @@
 	_owner = [device retain];
 	_compute = compute;
 	_info = *info;
+	_textureWriteMask = UINT32_MAX;
+	if (mesa.compute_get_reflection != NULL) {
+		const struct rwa_compute_reflection *reflection = NULL;
+		char why[256] = { 0 };
+
+		if (mesa.compute_get_reflection(compute, &reflection, why, sizeof(why)) == 0) {
+			_textureWriteMask = rw_texture_write_mask(reflection);
+		} else {
+			rw_print("compute texture access reflection unavailable; IOSurface write tracking stays conservative: %s\n",
+			         why);
+		}
+	}
 	_imageblockDataSize = mesa.compute_imageblock_data_size != NULL
 	    ? mesa.compute_imageblock_data_size(compute) : 0;
 	if ([descriptor respondsToSelector:sel_registerName("computeFunction")]) {
@@ -381,6 +412,7 @@
 }
 
 - (struct rwa_compute *)compute { return _compute; }
+- (uint32_t)textureWriteMask { return _textureWriteMask; }
 - (NSString *)annibaleKernelName { return _kernelName; }
 - (BOOL)groupFree { return _info.group_free != 0; }
 
@@ -446,6 +478,20 @@
 	_owner = [device retain];
 	_render = render;
 	_info = *info;
+	_vertexTextureWriteMask = UINT32_MAX;
+	_fragmentTextureWriteMask = UINT32_MAX;
+	if (mesa.render_get_reflection != NULL) {
+		struct rwa_render_reflection reflection = { 0 };
+		char why[256] = { 0 };
+
+		if (mesa.render_get_reflection(render, &reflection, why, sizeof(why)) == 0) {
+			_vertexTextureWriteMask = rw_texture_write_mask(reflection.vertex);
+			_fragmentTextureWriteMask = rw_texture_write_mask(reflection.fragment);
+		} else {
+			rw_print("render texture access reflection unavailable; IOSurface write tracking stays conservative: %s\n",
+			         why);
+		}
+	}
 	id vert = descriptor != nil ? [descriptor vertexFunction] : nil;
 	_vertexName = vert != nil ? [[vert name] copy] : nil;
 	id frag = descriptor != nil ? [descriptor fragmentFunction] : nil;
@@ -533,6 +579,8 @@
 	return index < 4 ? (const struct rw_g32_vattr_meta *)_vattrMeta[index] : NULL;
 }
 - (BOOL)writesDepth           { return _info.fragment_writes_depth != 0; }
+- (uint32_t)textureWriteMaskForVertexStage { return _vertexTextureWriteMask; }
+- (uint32_t)textureWriteMaskForFragmentStage { return _fragmentTextureWriteMask; }
 - (unsigned)vertexStreamMask  { return _info.vertex_stream_mask; }
 - (unsigned)vertexStreamCount { return _info.vertex_streams; }
 - (unsigned)vertexElementCount { return _info.vertex_attribute_count; }

@@ -491,7 +491,7 @@ NONE(drmSyncobjQuery2, __attribute__((unused)) int fd, __attribute__((unused)) u
  * it goes to the kernel; the kernel itself sees no syncobjs.
  */
 #define SYNCOBJS 4096
-static struct { bool used, signaled; uint32_t fence; } syncobj[SYNCOBJS];
+static struct { bool used, signaled; uint32_t fence; uint64_t generation; } syncobj[SYNCOBJS];
 static pthread_mutex_t syncobj_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t syncobj_change = PTHREAD_COND_INITIALIZER;
 
@@ -523,6 +523,7 @@ drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle)
 			syncobj[i].used = true;
 			syncobj[i].signaled = (flags & DRM_SYNCOBJ_CREATE_SIGNALED) != 0;
 			syncobj[i].fence = 0;
+			syncobj[i].generation++;
 			*handle = i;
 			pthread_mutex_unlock(&syncobj_lock);
 			return 0;
@@ -539,7 +540,10 @@ drmSyncobjDestroy(int fd, uint32_t handle)
 	(void)fd;
 	pthread_mutex_lock(&syncobj_lock);
 	if (syncobj_valid(handle)) {
+		syncobj[handle].generation++;
 		syncobj[handle].used = false;
+		syncobj[handle].signaled = false;
+		syncobj[handle].fence = 0;
 	}
 	pthread_mutex_unlock(&syncobj_lock);
 	return 0;
@@ -555,8 +559,11 @@ syncobj_set(const uint32_t *handles, uint32_t count, bool signaled)
 			errno = EINVAL;
 			return -EINVAL;
 		}
+	}
+	for (uint32_t i = 0; i < count; i++) {
 		syncobj[handles[i]].signaled = signaled;
 		syncobj[handles[i]].fence = 0;
+		syncobj[handles[i]].generation++;
 	}
 	pthread_cond_broadcast(&syncobj_change);
 	pthread_mutex_unlock(&syncobj_lock);
@@ -594,29 +601,20 @@ drmSyncobjTransfer(int fd, uint32_t dst, uint64_t dst_point, uint32_t src, uint6
 	}
 	syncobj[dst].signaled = syncobj[src].signaled;
 	syncobj[dst].fence = syncobj[src].fence;
+	syncobj[dst].generation++;
 	pthread_cond_broadcast(&syncobj_change);
 	pthread_mutex_unlock(&syncobj_lock);
 	return 0;
 }
 
-/* With syncobj_lock held: 1 done, 0 not yet, -1 can never be (no fence and not to wait for one). */
-static int
-syncobj_state(uint32_t handle, unsigned flags)
+/* The caller holds syncobj_lock. Fence status is queried after releasing it. */
+static bool
+syncobj_fence_snapshot(uint32_t handle, unsigned flags, uint32_t *fence, uint64_t *generation)
 {
-	if (syncobj[handle].signaled) {
-		return 1;
-	}
-	if (syncobj[handle].fence != 0) {
-		if (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) {
-			return 1;
-		}
-		if (fence_done(syncobj[handle].fence)) {
-			syncobj[handle].signaled = true;
-			return 1;
-		}
-		return 0;
-	}
-	return (flags & (DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE)) ? 0 : -1;
+	*fence = syncobj[handle].fence;
+	*generation = syncobj[handle].generation;
+	return !syncobj[handle].signaled && *fence != 0 &&
+	    !(flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE);
 }
 
 int
@@ -628,26 +626,35 @@ drmSyncobjWait(int fd, uint32_t *handles, unsigned count, int64_t timeout_nsec, 
 	for (;;) {
 		unsigned done = 0;
 		int first = -1;
+		uint32_t wait_handle = 0, wait_fence = 0;
+		uint64_t wait_generation = 0;
 
 		for (unsigned i = 0; i < count; i++) {
-			int state;
-
 			if (!syncobj_valid(handles[i])) {
 				pthread_mutex_unlock(&syncobj_lock);
 				errno = EINVAL;
 				return -EINVAL;
 			}
-			state = syncobj_state(handles[i], flags);
-			if (state < 0) {
+			if (syncobj[handles[i]].signaled ||
+			    (syncobj[handles[i]].fence != 0 &&
+			     (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE))) {
+				done++;
+				if (first < 0)
+					first = (int)i;
+				continue;
+			}
+			if (syncobj[handles[i]].fence != 0) {
+				if (wait_fence == 0) {
+					wait_handle = handles[i];
+					syncobj_fence_snapshot(handles[i], flags, &wait_fence, &wait_generation);
+				}
+				continue;
+			}
+			if (!(flags & (DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT |
+				    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE))) {
 				pthread_mutex_unlock(&syncobj_lock);
 				errno = EINVAL;
 				return -EINVAL;
-			}
-			if (state > 0) {
-				done++;
-				if (first < 0) {
-					first = (int)i;
-				}
 			}
 		}
 		if ((flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) ? done == count : done > 0) {
@@ -666,7 +673,24 @@ drmSyncobjWait(int fd, uint32_t *handles, unsigned count, int64_t timeout_nsec, 
 			errno = ETIME;
 			return -ETIME;
 		}
-		/* a fence is looked at again every 100 us; a syncobj without one waits to be given one */
+		/* WAIT_FENCE may take milliseconds. Never hold the process-wide lock across this
+		 * IOKit round trip, because submissions need it to publish output fences. */
+		if (wait_fence != 0) {
+			pthread_mutex_unlock(&syncobj_lock);
+			bool finished = fence_done(wait_fence);
+			pthread_mutex_lock(&syncobj_lock);
+			if (syncobj_valid(wait_handle) && syncobj[wait_handle].generation == wait_generation &&
+			    syncobj[wait_handle].fence == wait_fence && finished) {
+				syncobj[wait_handle].signaled = true;
+				syncobj[wait_handle].generation++;
+				pthread_cond_broadcast(&syncobj_change);
+				continue;
+			}
+			if (!syncobj_valid(wait_handle) || syncobj[wait_handle].generation != wait_generation ||
+			    syncobj[wait_handle].fence != wait_fence)
+				continue;
+		}
+		/* A fence is checked every 100 us; a syncobj without one waits to be given one. */
 		clock_gettime(CLOCK_REALTIME, &until);
 		until.tv_nsec += 100000;
 		if (until.tv_nsec >= 1000000000) {
@@ -713,6 +737,7 @@ submit_with_syncobjs(struct drm_msm_gem_submit *submit, size_t size)
 			if (syncobj_valid(handle)) {
 				syncobj[handle].signaled = false;
 				syncobj[handle].fence = submit->fence;
+				syncobj[handle].generation++;
 			}
 		}
 		pthread_cond_broadcast(&syncobj_change);

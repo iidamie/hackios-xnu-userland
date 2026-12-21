@@ -42,18 +42,61 @@ rw_wait_buffer_uses(unsigned *uses)
 	pthread_mutex_unlock(&rw_completion_lock);
 }
 
-/* A processor read of an IOSurface must see what the GPU wrote into it. The commit path records
- * which commit touched every surface-bound texture it had (reads over-marked: waiting on one is
- * a fence that has already fired); a CPU reader asks annibale_surface_writes_wait to stand on
- * the far side of that commit before it maps the surface. This is how the still pipeline's first
- * photograph came out black: the encoder read the engine's output surface while the commit that
- * wrote it was still in flight (kernel-12377-say16-ubo12). */
-#define RW_SURFACE_WRITES 256
-static struct { uint32_t sid; unsigned commit; } rw_surface_writes[RW_SURFACE_WRITES];
-static unsigned rw_completed_commit;
+/* A processor read of an IOSurface must see the GPU write that produced its contents. The commit
+ * path records shader resources whose AIR reflection says they are writable, render attachments,
+ * and copy destinations. It keeps one record per surface, device and commit, since distinct
+ * device queues do not establish ordering between their writes. */
+#define RW_SURFACE_WRITES_INITIAL 256u
+struct rw_surface_write {
+	uint32_t sid;
+	IOSurfaceRef surface;
+	id device;
+	unsigned commit;
+	bool completed;
+};
+static struct rw_surface_write rw_surface_writes_initial[RW_SURFACE_WRITES_INITIAL];
+static struct rw_surface_write *rw_surface_writes = rw_surface_writes_initial;
+static unsigned rw_surface_writes_capacity = RW_SURFACE_WRITES_INITIAL;
+
+/* The surface table indexes pending CPU-read dependencies, not a GPU queue limit. Grow it when a
+ * process has more than 256 distinct in-flight surfaces instead of making an unrelated commit
+ * sleep while holding rw_commit_lock. */
+static bool
+rw_surface_writes_grow(void)
+{
+	if (rw_surface_writes_capacity > UINT_MAX / 2u) {
+		return false;
+	}
+	unsigned capacity = rw_surface_writes_capacity * 2u;
+	struct rw_surface_write *writes = malloc((size_t)capacity * sizeof(*writes));
+
+	if (writes == NULL) {
+		return false;
+	}
+	memcpy(writes, rw_surface_writes,
+	       (size_t)rw_surface_writes_capacity * sizeof(*writes));
+	memset(writes + rw_surface_writes_capacity, 0,
+	       (size_t)(capacity - rw_surface_writes_capacity) * sizeof(*writes));
+	if (rw_surface_writes != rw_surface_writes_initial) {
+		free(rw_surface_writes);
+	}
+	rw_surface_writes = writes;
+	rw_surface_writes_capacity = capacity;
+	return true;
+}
 
 static void
-rw_surface_commit_mark(id texture, unsigned commit)
+rw_surface_write_release(struct rw_surface_write *write)
+{
+	if (write->surface != NULL) {
+		CFRelease(write->surface);
+	}
+	[write->device release];
+	memset(write, 0, sizeof(*write));
+}
+
+static void
+rw_surface_commit_mark(id texture, id device, unsigned commit)
 {
 	if (texture == nil) {
 		return;
@@ -66,50 +109,55 @@ rw_surface_commit_mark(id texture, unsigned commit)
 	uint32_t sid = ann_surface_id(sf);
 	pthread_mutex_lock(&rw_completion_lock);
 	for (;;) {
-		unsigned slot = RW_SURFACE_WRITES, reclaim = RW_SURFACE_WRITES, oldest = 0;
-		for (unsigned i = 0; i < RW_SURFACE_WRITES; i++) {
-			if (rw_surface_writes[i].sid == sid) {
-				slot = i;
+		unsigned duplicate = rw_surface_writes_capacity;
+		unsigned reclaim = rw_surface_writes_capacity, oldest = 0;
+		for (unsigned i = 0; i < rw_surface_writes_capacity; i++) {
+			if (rw_surface_writes[i].surface == sf &&
+			    rw_surface_writes[i].device == device &&
+			    rw_surface_writes[i].commit == commit) {
+				duplicate = i;
 				break;
 			}
-			if (reclaim == RW_SURFACE_WRITES &&
-			    (rw_surface_writes[i].sid == 0 ||
-			     rw_surface_writes[i].commit <= rw_completed_commit)) {
+			if (reclaim == rw_surface_writes_capacity &&
+			    (rw_surface_writes[i].surface == NULL || rw_surface_writes[i].completed)) {
 				reclaim = i;
 			}
 			if (rw_surface_writes[i].commit < rw_surface_writes[oldest].commit) {
 				oldest = i;
 			}
 		}
-		if (slot == RW_SURFACE_WRITES) {
-			slot = reclaim;
-		}
-		if (slot < RW_SURFACE_WRITES) {
-			rw_surface_writes[slot].sid = sid;
-			rw_surface_writes[slot].commit = commit;
+		if (duplicate < rw_surface_writes_capacity) {
 			break;
 		}
-		/* Table full of genuinely in-flight writes: wait for the oldest before reusing it. */
+		if (reclaim < rw_surface_writes_capacity) {
+			rw_surface_write_release(&rw_surface_writes[reclaim]);
+				rw_surface_writes[reclaim] = (struct rw_surface_write) {
+				.sid = sid, .surface = (IOSurfaceRef)CFRetain(sf), .device = [device retain],
+				.commit = commit, .completed = false,
+			};
+			break;
+		}
+		if (rw_surface_writes_grow()) {
+			continue;
+		}
+		/* Allocation failure is the only case where the table cannot grow. Keep all
+		 * pending records and wait for one completion before retrying insertion. */
 		unsigned wait_target = rw_surface_writes[oldest].commit;
-		if (pthread_equal(pthread_self(), rw_completion_tid) ||
-		    rw_completed_commit >= wait_target) {
-			rw_surface_writes[oldest].sid = sid;
-			rw_surface_writes[oldest].commit = commit;
-			break;
-		}
 		struct timespec deadline;
 		clock_gettime(CLOCK_REALTIME, &deadline);
 		deadline.tv_sec += 4;
-		while (rw_completed_commit < wait_target) {
-			if (pthread_cond_timedwait(&rw_completion_done, &rw_completion_lock,
-			                           &deadline) != 0) {
-				rw_surface_writes[oldest].sid = sid;
-				rw_surface_writes[oldest].commit = commit;
-				goto done;
+		while (rw_surface_writes[oldest].commit == wait_target &&
+		       !rw_surface_writes[oldest].completed) {
+			int wait_rc = pthread_cond_timedwait(&rw_completion_done, &rw_completion_lock,
+			                                    &deadline);
+			if (wait_rc != 0) {
+				rw_print("surface write table growth failed; still waiting for commit %u rather than replacing a live write\n",
+				         wait_target);
+				clock_gettime(CLOCK_REALTIME, &deadline);
+				deadline.tv_sec += 4;
 			}
 		}
 	}
-done:
 	pthread_mutex_unlock(&rw_completion_lock);
 }
 
@@ -120,20 +168,69 @@ annibale_surface_writes_wait(uint32_t sid)
 		return;   /* the completion thread cannot wait on the work it is announcing */
 	}
 	pthread_mutex_lock(&rw_completion_lock);
-	unsigned target = 0;
-	for (unsigned i = 0; i < RW_SURFACE_WRITES; i++) {
-		if (rw_surface_writes[i].sid == sid) {
-			target = rw_surface_writes[i].commit;
+	for (;;) {
+		unsigned slot = rw_surface_writes_capacity;
+		for (unsigned i = 0; i < rw_surface_writes_capacity; i++) {
+			if (rw_surface_writes[i].surface != NULL && rw_surface_writes[i].sid == sid &&
+			    !rw_surface_writes[i].completed) {
+				slot = i;
+				break;
+			}
+		}
+		if (slot == rw_surface_writes_capacity) {
 			break;
 		}
-	}
-	if (target != 0) {
+		unsigned target = rw_surface_writes[slot].commit;
 		struct timespec deadline;
 		clock_gettime(CLOCK_REALTIME, &deadline);
 		deadline.tv_sec += 4;
-		while (rw_completed_commit < target) {
+		while (rw_surface_writes[slot].surface != NULL && rw_surface_writes[slot].sid == sid &&
+		       rw_surface_writes[slot].commit == target &&
+		       !rw_surface_writes[slot].completed) {
 			if (pthread_cond_timedwait(&rw_completion_done, &rw_completion_lock, &deadline) != 0) {
+				rw_print("surface %u is still waiting for writer commit %u\n", sid, target);
+				clock_gettime(CLOCK_REALTIME, &deadline);
+				deadline.tv_sec += 4;
+			}
+		}
+	}
+	pthread_mutex_unlock(&rw_completion_lock);
+}
+
+/* Pointer identity distinguishes a newly allocated IOSurface when the kernel reuses an ID.
+ * The retained table reference prevents an in-flight surface pointer from being recycled. */
+void
+annibale_surface_writes_wait_surface(IOSurfaceRef surface)
+{
+	if (surface == NULL || pthread_equal(pthread_self(), rw_completion_tid)) {
+		return;
+	}
+	pthread_mutex_lock(&rw_completion_lock);
+	for (;;) {
+		unsigned slot = rw_surface_writes_capacity;
+		for (unsigned i = 0; i < rw_surface_writes_capacity; i++) {
+			if (rw_surface_writes[i].surface == surface && !rw_surface_writes[i].completed) {
+				slot = i;
 				break;
+			}
+		}
+		if (slot == rw_surface_writes_capacity) {
+			break;
+		}
+		unsigned target = rw_surface_writes[slot].commit;
+		id device = rw_surface_writes[slot].device;
+		struct timespec deadline;
+		clock_gettime(CLOCK_REALTIME, &deadline);
+		deadline.tv_sec += 4;
+		while (rw_surface_writes[slot].surface == surface &&
+		       rw_surface_writes[slot].device == device &&
+		       rw_surface_writes[slot].commit == target &&
+		       !rw_surface_writes[slot].completed) {
+			if (pthread_cond_timedwait(&rw_completion_done, &rw_completion_lock, &deadline) != 0) {
+				rw_print("surface %u is still waiting for writer commit %u\n",
+				         rw_surface_writes[slot].sid, target);
+				clock_gettime(CLOCK_REALTIME, &deadline);
+				deadline.tv_sec += 4;
 			}
 		}
 	}
@@ -336,7 +433,15 @@ static void *rw_completion_main(void *unused);
 	completed = _completed;
 	_completed = nil;
 	__atomic_store_n(&_phase, RW_CB_PHASE_FINISHED, __ATOMIC_RELEASE);
-	rw_completed_commit = commit;
+	if (!wait_failed) {
+		id owner = [_queue device];
+		for (unsigned i = 0; i < rw_surface_writes_capacity; i++) {
+			if (rw_surface_writes[i].surface != NULL && rw_surface_writes[i].device == owner &&
+			    rw_surface_writes[i].commit <= commit) {
+				rw_surface_writes[i].completed = true;
+			}
+		}
+	}
 	pthread_cond_broadcast(&rw_completion_done);
 	pthread_mutex_unlock(&rw_completion_lock);
 	rw_timing_completion(commit, began_us - queued_us, fence_us, writeback_us, !_failed);

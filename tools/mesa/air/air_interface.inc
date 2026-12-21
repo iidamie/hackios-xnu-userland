@@ -211,6 +211,25 @@ make_io_var(struct air_ctx *c, nir_variable_mode mode, const struct air_type *t,
    return var;
 }
 
+/* Fragment inputs name their source with user(TEXCOORDn). Vertex outputs carry
+ * TEXCOORDn directly, so retain the inner semantic for pipeline linking. */
+static const char *
+varying_semantic_name(void *mem_ctx, const char *name)
+{
+   if (!name)
+      return NULL;
+   size_t len = strlen(name);
+   if (len > 6 && !strncmp(name, "user(", 5) && name[len - 1] == ')') {
+      char *inner = ralloc_size(mem_ctx, len - 5);
+      if (!inner)
+         return name;
+      memcpy(inner, name + 5, len - 6);
+      inner[len - 6] = '\0';
+      return inner;
+   }
+   return name;
+}
+
 /* fragment inputs and vertex outputs take the slots in the order they appear;
  * the runtime links the two sides by name (docs/air.md section 7.5)
  */
@@ -222,7 +241,7 @@ add_varying(struct air_ctx *c, const char *name, unsigned slot, unsigned comps,
    info->varyings = reralloc(c->mem_ctx, info->varyings, struct air_varying,
                              info->num_varyings + 1);
    info->varyings[info->num_varyings++] = (struct air_varying) {
-      .name = name, .slot = slot, .components = comps,
+      .name = varying_semantic_name(c->mem_ctx, name), .slot = slot, .components = comps,
       .flat = md_key(node, "air.flat") >= 0,
       .centroid = md_key(node, "air.centroid") >= 0,
       .sample = md_key(node, "air.sample") >= 0,
@@ -770,8 +789,15 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
        */
       if (c->nir->info.stage == MESA_SHADER_VERTEX)
          return translate_vertex_attribute(c, node, param, t);
+      const char *name = NULL;
+      int semantic = md_key(node, "air.fragment_input");
+      if (semantic < 0)
+         semantic = md_key(node, "air.stage_in");
+      if (semantic >= 0)
+         name = md_str(node, semantic + 1);
+      if (!name)
+         name = md_key_str(node, "air.arg_name");
       unsigned slot = VARYING_SLOT_VAR0 + (*next_varying)++;
-      const char *name = md_key_str(node, "air.arg_name");
       nir_variable *var = make_io_var(c, nir_var_shader_in, t, slot, name);
       var->data.driver_location = c->nir->num_inputs++;
       if (md_key(node, "air.flat") >= 0)
@@ -844,8 +870,9 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
    } else if (md_key(node, "air.viewport_array_index") >= 0) {
       location = VARYING_SLOT_VIEWPORT;
    } else if (md_key(node, "air.vertex_output") >= 0) {
+      const char *varying_name = md_str(node, md_key(node, "air.vertex_output") + 1);
       location = VARYING_SLOT_VAR0 + (*next_varying)++;
-      add_varying(c, md_str(node, md_key(node, "air.vertex_output") + 1), location,
+      add_varying(c, varying_name, location,
                   air_nir_components(t), node);
    } else {
       for (unsigned i = 0; i < node->num_ops; i++) {

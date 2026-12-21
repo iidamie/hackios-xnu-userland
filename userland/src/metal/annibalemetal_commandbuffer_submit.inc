@@ -1,5 +1,8 @@
 /* Commit execution retains the existing work order and completion path. */
-static void rw_surface_commit_mark(id texture, unsigned commit);   /* annibalemetal_completion.inc */
+static void rw_surface_commit_mark(id texture, id device, unsigned commit);
+
+#define RW_MARK_SURFACE(texture) \
+	(rw_surface_commit_mark((texture), [_queue device], this_commit))
 
 /*
  * S7 Stage 2 low-frequency display-surface damage probe (off by default, zero overhead when
@@ -414,24 +417,62 @@ rw_yield_adopt(struct rwa_device *device)
 	unsigned prev_in_flight = commit_in_flight;
 	commit_started = started;
 	unsigned this_commit = ++commit_count;
-	/* Every surface-bound texture this commit touches is recorded so a processor-side reader
-	 * can wait for the write (annibale_surface_writes_wait): the still pipeline's encoder
-	 * reads the engine's IOSurface output on the CPU, and without this the read can land
-	 * while the write is still in flight -- the first shot of a session came out black. */
+	/* Record actual shader texture writers, render attachments, and copy destinations before
+	 * submission. Processor-side readers can then wait on the surface they map without treating
+	 * sampled textures and copy sources as writes. */
 	Class bufferClass = [AnnibaleMetalBuffer class];
 	for (AnnibaleMetalWork *mark in _work) {
+		uint32_t fragment_writes = 0, vertex_writes = 0;
+
 		if (!on_defer_q)
 			rw_work_buffer_uses(mark, bufferClass, true);
-		for (unsigned i = 0; i < mark->textureCount; i++)
-			rw_surface_commit_mark(mark->textures[i], this_commit);
-		for (unsigned i = 0; i < mark->vertexTextureCount; i++)
-			rw_surface_commit_mark(mark->vertexTextures[i], this_commit);
-		for (unsigned i = 0; i < mark->colorCount; i++)
-			rw_surface_commit_mark(mark->color[i], this_commit);
-		for (unsigned i = 0; i < 8; i++)
-			rw_surface_commit_mark(mark->resolve[i], this_commit);
-		rw_surface_commit_mark(mark->depth, this_commit);
+		if (mark->render != nil) {
+			fragment_writes = [mark->render textureWriteMaskForFragmentStage];
+			vertex_writes = [mark->render textureWriteMaskForVertexStage];
+		} else if (mark->pipeline != nil) {
+			fragment_writes = [(AnnibaleMetalComputePipeline *)mark->pipeline textureWriteMask];
+		} else if (mark->copyKind == RW_COPY_CLEAR) {
+			if (mark->clears) {
+				for (unsigned i = 0; i < mark->colorCount; i++)
+					RW_MARK_SURFACE(mark->color[i]);
+			}
+			for (unsigned i = 0; i < 8; i++)
+				RW_MARK_SURFACE(mark->resolve[i]);
+			if (mark->clearsDepth || mark->clearsStencil)
+				RW_MARK_SURFACE(mark->depth);
+		} else if (mark->copyKind == RW_COPY_TEXTURE && mark->textureCount > 1) {
+			RW_MARK_SURFACE(mark->textures[1]);
+		} else if (mark->textureCount != 0 &&
+		           (mark->copyKind == RW_COPY_BUFFER_TEXTURE ||
+		            mark->copyKind == RW_COPY_MIPMAP ||
+		            mark->copyKind == RW_COPY_RGB2P_BEGIN ||
+		            mark->copyKind == RW_COPY_RGB2P_END ||
+		            mark->copyKind == RW_COPY_ROTATION_STORE)) {
+			RW_MARK_SURFACE(mark->textures[0]);
+		}
+		for (unsigned i = 0; i < mark->textureCount; i++) {
+			if ((fragment_writes & (1u << i)) != 0)
+				RW_MARK_SURFACE(mark->textures[i]);
+		}
+		for (unsigned i = 0; i < mark->vertexTextureCount; i++) {
+			if ((vertex_writes & (1u << i)) != 0)
+				RW_MARK_SURFACE(mark->vertexTextures[i]);
+		}
+		if (mark->render != nil) {
+			for (unsigned i = 0; i < mark->colorCount; i++) {
+				const struct rwa_color_blend *blend = [mark->render colorBlendAtIndex:i];
+
+				if (blend != NULL && blend->write_mask != 0)
+					RW_MARK_SURFACE(mark->color[i]);
+				RW_MARK_SURFACE(mark->resolve[i]);
+			}
+			if (mark->depthStencilState != nil &&
+			    ([mark->depthStencilState writesDepth] ||
+			     [mark->depthStencilState writesStencil]))
+				RW_MARK_SURFACE(mark->depth);
+		}
 	}
+#undef RW_MARK_SURFACE
 	pthread_once(&rw_watch_once, rw_start_watch);
 	commit_progress_us = rw_now_us();
 	commit_in_flight = commit_count;

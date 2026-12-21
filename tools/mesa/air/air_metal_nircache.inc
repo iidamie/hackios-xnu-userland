@@ -30,7 +30,9 @@
 
 #define NIRC_DEFAULT_DIR   "/private/var/db/annibale-nircache"
 #define NIRC_MAGIC         0x4352494eu /* "NIRC" */
-#define NIRC_VERSION       2u
+/* Varying interface names and linked slots changed. Old entries have declaration-order
+ * input locations and must be translated again before pipeline-time linking. */
+#define NIRC_VERSION       4u
 #define NIRC_MAX_FILE_SIZE (64u << 20)
 #define NIRC_MAX_ARRAY_LEN 65536u
 #define NIRC_MAX_REFL_DEPTH 64u

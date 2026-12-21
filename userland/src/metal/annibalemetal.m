@@ -96,6 +96,7 @@
 #include <IOKit/IOKitLib.h>
 #include <mach/mach_time.h>
 #include <dlfcn.h>
+#include <limits.h>
 
 #include "annibale_drawable.h"
 #include <stdarg.h>
@@ -343,6 +344,8 @@ struct rwa_draw {
 	unsigned pass_opengl_mode_enabled;
 	unsigned point_coord_yflip_enabled;
 	float alpha_test_reference;
+	unsigned cull_mode, front_facing_winding, triangle_fill_mode;
+	float depth_bias, depth_bias_slope_scale, depth_bias_clamp;
 };
 
 /*
@@ -465,11 +468,22 @@ _Static_assert(sizeof(struct rwa_render_info) == 116 &&
 		   offsetof(struct rwa_render_info, blend_enabled_mask) == 108,
 	       "struct rwa_render_info here is not the shape air_metal.c asserts, and this "
 	       "one the LIBRARY writes into: too short is a buffer overrun");
-_Static_assert(sizeof(struct rwa_draw) == 344 &&
+_Static_assert((int)MTLCullModeNone == 0 && (int)MTLCullModeFront == 1 &&
+		   (int)MTLCullModeBack == 2 && (int)MTLWindingClockwise == 0 &&
+		   (int)MTLWindingCounterClockwise == 1 &&
+		   (int)MTLTriangleFillModeFill == 0 && (int)MTLTriangleFillModeLines == 1,
+	       "MTL rasterizer enums are not what air_metal_rast.inc assumes");
+_Static_assert(sizeof(struct rwa_draw) == 368 &&
 		   offsetof(struct rwa_draw, resolve_yinvert_mask) == 324 &&
 		   offsetof(struct rwa_draw, pass_opengl_mode_enabled) == 328 &&
 		   offsetof(struct rwa_draw, point_coord_yflip_enabled) == 332 &&
-		   offsetof(struct rwa_draw, alpha_test_reference) == 336,
+		   offsetof(struct rwa_draw, alpha_test_reference) == 336 &&
+		   offsetof(struct rwa_draw, cull_mode) == 340 &&
+		   offsetof(struct rwa_draw, front_facing_winding) == 344 &&
+		   offsetof(struct rwa_draw, triangle_fill_mode) == 348 &&
+		   offsetof(struct rwa_draw, depth_bias) == 352 &&
+		   offsetof(struct rwa_draw, depth_bias_slope_scale) == 356 &&
+		   offsetof(struct rwa_draw, depth_bias_clamp) == 360,
 	       "struct rwa_draw here is not the shape air_metal.c asserts: pass state was "
 	       "inserted in the middle, or only one of the two copies was rebuilt");
 
@@ -953,6 +967,7 @@ struct gem_close { uint32_t handle, pad; };
 	AnnibaleMetalDevice *_owner;
 	struct rwa_compute *_compute;
 	struct rwa_compute_info _info;
+	uint32_t _textureWriteMask;
 	unsigned _imageblockDataSize;
 	uint32_t _limitsMaterialized;
 	NSString *_kernelName;
@@ -968,6 +983,7 @@ struct gem_close { uint32_t handle, pad; };
 				info:(const struct rwa_compute_info *)info
 			  descriptor:(id)descriptor;
 - (struct rwa_compute *)compute;
+- (uint32_t)textureWriteMask;
 - (BOOL)groupFree;
 @end
 
@@ -1018,6 +1034,7 @@ struct rw_g32_vattr_meta;
 	struct rwa_color_blend _colorBlend[8];
 	NSString *_vertexName;
 	NSString *_fragmentName;
+	uint32_t _vertexTextureWriteMask, _fragmentTextureWriteMask;
 	unsigned _vattrMeta[4][4]; /* [attr 0..3] = { format, offset, buffer_index, stride } */
 }
 - (struct rwa_render *)render;
@@ -1030,6 +1047,8 @@ struct rw_g32_vattr_meta;
  * drops those writes -- Metal's own behaviour -- and a draw that says so is the difference
  * between a measurement and a colour attachment holding its clear value. */
 - (BOOL)writesDepth;
+- (uint32_t)textureWriteMaskForVertexStage;
+- (uint32_t)textureWriteMaskForFragmentStage;
 /* Which buffer indices this pipeline's vertex stage FETCHES ATTRIBUTES from, one bit
  * each, and how many slots that covers. Metal has ONE table behind
  * -setVertexBuffer:offset:atIndex: and both the vertex descriptor's layouts and the
@@ -1099,6 +1118,8 @@ struct rw_g32_vattr_meta;
 - (instancetype)initWithAnnibaleDevice:(AnnibaleMetalDevice *)device
 				state:(struct rwa_depth_stencil *)state
 			   descriptor:(MTLDepthStencilDescriptor *)descriptor;
+- (BOOL)writesDepth;
+- (BOOL)writesStencil;
 @end
 
 /*
