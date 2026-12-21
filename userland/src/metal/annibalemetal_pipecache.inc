@@ -13,17 +13,19 @@
  * are kept; past that the one idle longest is destroyed. The default was raised from 96 for the
  * prewarm replay (annibalemetal_prewarm.inc): backboardd's working set is measured at 230
  * pipelines a boot, and a cap below the working set evicts replayed pipelines during the replay
- * itself -- the ones replayed first are the ones idle longest. 384 covers the measured sets
- * (backboardd 230, cameracaptured 221) with headroom for transients; the memory it can pin is
- * the working set's own, tens of MB at the report's upper estimate, which is the price the
- * prewarm design already pays. ANNIBALE_PIPE_IDLE_MAX overrides it.
+ * itself -- the ones replayed first are the ones idle longest. Earlier boots measured 230
+ * backboardd pipelines and 221 cameracaptured pipelines. interactive-21 observed 450 successful
+ * backboardd replays from a 512-record harvest, so the previous cap of 384 could evict at least
+ * 66 replayed entries before any foreground request used them. A 512-entry cap holds the largest
+ * observed replay set and leaves room for transients, with a corresponding increase in memory
+ * use. ANNIBALE_PIPE_IDLE_MAX overrides it.
  */
 #include <CommonCrypto/CommonDigest.h>
 #import <objc/runtime.h>
 #include <os/lock.h>
 #include <pthread.h>
 
-#define RW_PIPE_IDLE_MAX         384
+#define RW_PIPE_IDLE_MAX         512
 #define RW_COMPUTE_PIPE_IDLE_MAX 2048
 #define RW_COMPUTE_BUCKETS       256
 
