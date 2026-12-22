@@ -1,8 +1,8 @@
 /* Commit execution retains the existing work order and completion path. */
-static void rw_surface_commit_mark(id texture, id device, unsigned commit);
+static bool rw_surface_commit_mark(id texture, id device, unsigned commit);
 
 #define RW_MARK_SURFACE(texture) \
-	(rw_surface_commit_mark((texture), [_queue device], this_commit))
+	(surface_writes_ready = surface_writes_ready && rw_surface_commit_mark((texture), owner, this_commit))
 
 /*
  * S7 Stage 2 low-frequency display-surface damage probe (off by default, zero overhead when
@@ -400,6 +400,8 @@ rw_external_event_wait(NSArray *work, NSUInteger index)
 	 * submission. Processor-side readers can then wait on the surface they map without treating
 	 * sampled textures and copy sources as writes. */
 	Class bufferClass = [AnnibaleMetalBuffer class];
+	id owner = [_queue device];
+	bool surface_writes_ready = true;
 	for (AnnibaleMetalWork *mark in _work) {
 		uint32_t fragment_writes = 0, vertex_writes = 0;
 
@@ -452,11 +454,21 @@ rw_external_event_wait(NSArray *work, NSUInteger index)
 		}
 	}
 #undef RW_MARK_SURFACE
+	__atomic_store_n(&_status, RW_CB_COMMITTED, __ATOMIC_RELEASE);
+	__atomic_store_n(&_phase, RW_CB_PHASE_COMMITTED, __ATOMIC_RELEASE);
+	if (!surface_writes_ready) {
+		[self failWith:"cannot record command buffer IOSurface writes"];
+		[self annibaleReturnSlot];
+		commit_started = prev_started;
+		commit_in_flight = prev_in_flight;
+		pthread_mutex_unlock(&rw_commit_lock);
+		rw_log_slow_wait("commit_lock", lock_began, lock_acquired);
+		[self annibaleCompleteLater:this_commit fence:NULL];
+		return;
+	}
 	pthread_once(&rw_watch_once, rw_start_watch);
 	commit_progress_us = rw_now_us();
 	commit_in_flight = commit_count;
-	__atomic_store_n(&_status, RW_CB_COMMITTED, __ATOMIC_RELEASE);
-	__atomic_store_n(&_phase, RW_CB_PHASE_COMMITTED, __ATOMIC_RELEASE);
 	/* Textures laid over buffers get the callers' bytes copied into them again: the
 	 * processor may have written those buffers since the last -commit, and Metal's own
 	 * promise is that a texture over a buffer reads what is there now.
