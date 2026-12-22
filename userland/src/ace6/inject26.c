@@ -843,6 +843,32 @@ ca_boot_refresh_rate(const char *args, const char *key, unsigned long minimum, u
 	return 0;
 }
 
+/* The scan-calibrated framebuffer publishes a fixed 32.32 second period.
+ * Read it once, before QuartzCore caches its heartbeat. */
+static uint64_t
+ca_panel_interval(void)
+{
+	io_service_t fb = IOServiceGetMatchingService(kIOMainPortDefault,
+	    IOServiceMatching("IOMobileFramebuffer"));
+	if (fb == IO_OBJECT_NULL) return 0;
+	CFTypeRef refresh = IORegistryEntryCreateCFProperty(fb, CFSTR("IOMFBDisplayRefresh"), NULL, 0);
+	IOObjectRelease(fb);
+	int64_t interval = 0;
+	if (refresh != NULL) {
+		if (CFGetTypeID(refresh) == CFDictionaryGetTypeID()) {
+			CFTypeRef min = CFDictionaryGetValue((CFDictionaryRef)refresh, CFSTR("displayMinRefreshInterval"));
+			CFTypeRef max = CFDictionaryGetValue((CFDictionaryRef)refresh, CFSTR("displayMaxRefreshInterval"));
+			if (min != NULL && max != NULL && CFGetTypeID(min) == CFNumberGetTypeID() &&
+			    CFGetTypeID(max) == CFNumberGetTypeID() && !CFNumberIsFloatType((CFNumberRef)min) &&
+			    !CFNumberIsFloatType((CFNumberRef)max) && CFEqual(min, max)) {
+				if (!CFNumberGetValue((CFNumberRef)min, kCFNumberSInt64Type, &interval)) interval = 0;
+			}
+		}
+		CFRelease(refresh);
+	}
+	return interval > 0 ? (uint64_t)interval : 0;
+}
+
 /* QuartzCore can use a separate heartbeat even when IOMobileFramebuffer
  * exposes high-refresh timings. Set its boot default in the display server
  * before starting the HID services. Explicit caenv settings follow.
@@ -856,8 +882,22 @@ ca_set_display_heartbeat(const char *args)
 		rate = ca_boot_refresh_rate(args, "fb_hz=", 1, 240);
 	}
 	if (rate > 60 && rate <= 240) {
-		char hz[4];
-		snprintf(hz, sizeof(hz), "%lu", rate);
+		char hz[16];
+		uint64_t measured = 0;
+		if (rate == 120 && getenv("CA_HEARTBEAT_RATE") == NULL &&
+		    ca_boot_refresh_rate(args, "fb_scan=", 1, 1) == 1) {
+			const uint64_t interval = ca_panel_interval();
+			/* Preserve the exact integer default when the kernel fell back to nominal timing. */
+			if (interval != (1ULL << 32) / rate && interval >= (1ULL << 32) / 123 &&
+			    interval <= (1ULL << 32) / 117) {
+				measured = ((1000000ULL << 32) + interval / 2) / interval;
+			}
+		}
+		if (measured) {
+			snprintf(hz, sizeof(hz), "%u.%06u", (unsigned)(measured / 1000000), (unsigned)(measured % 1000000));
+		} else {
+			snprintf(hz, sizeof(hz), "%lu", rate);
+		}
 		if (setenv("CA_HEARTBEAT_RATE", hz, 0) == 0) {
 			say("hakios: backboardd CA_HEARTBEAT_RATE=%s\n", getenv("CA_HEARTBEAT_RATE"));
 		}
