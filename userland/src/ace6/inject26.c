@@ -821,16 +821,62 @@ __attribute__((used)) static struct {
 	{ (const void *)(uintptr_t)&rw_swap_event_signal, (const void *)(uintptr_t)&IOMobileFramebufferSwapSetEventSignal },
 };
 
+static unsigned long
+ca_boot_refresh_rate(const char *args, const char *key, unsigned long minimum, unsigned long maximum)
+{
+	size_t key_len = strlen(key);
+	const char *word = args;
+
+	while (*(word += strspn(word, " \t")) != '\0') {
+		size_t length = strcspn(word, " \t");
+		if (length >= key_len && strncmp(word, key, key_len) == 0) {
+			const char *value = word + key_len;
+			char *end;
+			if (*value < '0' || *value > '9') {
+				return 0;
+			}
+			unsigned long rate = strtoul(value, &end, 10);
+			return end == word + length && rate >= minimum && rate <= maximum ? rate : 0;
+		}
+		word += length;
+	}
+	return 0;
+}
+
+/* QuartzCore can use a separate heartbeat even when IOMobileFramebuffer
+ * exposes high-refresh timings. Set its boot default in the display server
+ * before starting the HID services. Explicit caenv settings follow.
+ * See oosexgang/hakios-xnu-kernel#40. */
+static void
+ca_set_display_heartbeat(const char *args)
+{
+	unsigned long rate = ca_boot_refresh_rate(args, "fb_ca_hz=", 24, 480);
+
+	if (rate == 0) {
+		rate = ca_boot_refresh_rate(args, "fb_hz=", 1, 240);
+	}
+	if (rate > 60 && rate <= 240) {
+		char hz[4];
+		snprintf(hz, sizeof(hz), "%lu", rate);
+		if (setenv("CA_HEARTBEAT_RATE", hz, 0) == 0) {
+			say("hakios: backboardd CA_HEARTBEAT_RATE=%s\n", getenv("CA_HEARTBEAT_RATE"));
+		}
+	}
+}
+
 /* Boot-arg caenv=NAME=VALUE (as many as wanted): into this process's environment, for CoreAnimation's
  * own switches (CA_DISABLE_BACKDROP_CACHE=1, CA_DISABLE_FILTER_MERGING=1, ...). Set before CA starts. */
 static void
-caenv_from_bootargs(void)
+caenv_from_bootargs(bool display_server)
 {
 	char args[2048] = "";
 	size_t size = sizeof(args) - 1;
 
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
 		return;
+	}
+	if (display_server) {
+		ca_set_display_heartbeat(args);
 	}
 	for (const char *a = args; (a = strstr(a, "caenv=")) != NULL; a += 6) {
 		char setting[160];
@@ -1866,10 +1912,11 @@ static void
 hakios26_init(void)
 {
 	const char *name = getprogname();
+	bool display_server = name != NULL && strcmp(name, "backboardd") == 0;
 
 	say("hakios: loaded into %s (pid %d)\n", name ? name : "?", getpid());
-	caenv_from_bootargs();
-	if (name != NULL && strcmp(name, "backboardd") == 0) {
+	caenv_from_bootargs(display_server);
+	if (display_server) {
 		input_start();
 		rw_schedule_samples("backboardd");
 	} else if (name != NULL && strcmp(name, "SpringBoard") == 0) {
