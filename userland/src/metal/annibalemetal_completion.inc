@@ -365,58 +365,6 @@ static void *rw_completion_main(void *unused);
 		mesa.buffer_textures_writeback(device);
 		writeback_us = rw_now_us() - writeback_began;
 	}
-	/* Still-capture triage (A1 first-shot dark): after the fence, a compute work that
-	 * touched an IOSurface gets every internal texture it bound sampled at the centre
-	 * texel -- written-vs-unwritten separates "the fusion read an empty input" from
-	 * "the fusion read a populated input and still wrote zeros". */
-	static unsigned probe_budget;
-	if (!_failed && probe_budget < 128) {
-		for (AnnibaleMetalWork *work in _work) {
-			if (work->pipeline == nil || work->textureCount == 0)
-				continue;
-			BOOL touches_surface = NO;
-			for (unsigned i = 0; i < work->textureCount && !touches_surface; i++) {
-				id t = work->textures[i];
-				void *sf = [t respondsToSelector:sel_registerName("iosurface")] ?
-				    ((void *(*)(id, SEL))objc_msgSend)(t, sel_registerName("iosurface")) : NULL;
-				touches_surface = sf != NULL;
-			}
-			if (!touches_surface)
-				continue;
-			const char *pname = "?";
-			if ([work->pipeline respondsToSelector:sel_registerName("annibaleKernelName")]) {
-				NSString *kn = ((id (*)(id, SEL))objc_msgSend)(
-				    work->pipeline, sel_registerName("annibaleKernelName"));
-				if ([kn isKindOfClass:[NSString class]] && [kn length] != 0)
-					pname = [kn UTF8String];
-			}
-			for (unsigned i = 0; i < work->textureCount && probe_budget < 128; i++) {
-				id t = work->textures[i];
-				if (t == nil || ![t respondsToSelector:@selector(getBytes:bytesPerRow:fromRegion:mipmapLevel:)])
-					continue;
-				unsigned w = (unsigned)[t width], h = (unsigned)[t height];
-				if (w == 0 || h == 0)
-					continue;
-				unsigned char sample[256] = { 0 };
-				MTLRegion region = MTLRegionMake3D(w / 2, h / 2, 0, 4, 8, 1);
-				probe_budget++;
-				[t getBytes:sample bytesPerRow:32 fromRegion:region
-				mipmapLevel:0];
-				unsigned nz = 0, mx = 0, sum = 0;
-				for (unsigned b = 0; b < sizeof(sample); b++) {
-					nz += sample[b] != 0;
-					mx = sample[b] > mx ? sample[b] : mx;
-					sum += sample[b];
-				}
-				void *sf = [t respondsToSelector:sel_registerName("iosurface")] ?
-				    ((void *(*)(id, SEL))objc_msgSend)(t, sel_registerName("iosurface")) : NULL;
-				rw_print("probe %s commit %u tex%u %s%u %ux%u nz=%u mx=%u sum=%u\n", pname, commit, i,
-					 sf != NULL ? "s" : "t",
-					 sf != NULL ? ann_surface_id(sf) : (unsigned)(uintptr_t)t,
-					 w, h, nz, mx, sum);
-			}
-		}
-	}
 	/* The fence and any CPU writeback have finished. Retire bindings on
 	 * error too, before waking clients or delivering completion handlers. */
 	Class bufferClass = [AnnibaleMetalBuffer class];
