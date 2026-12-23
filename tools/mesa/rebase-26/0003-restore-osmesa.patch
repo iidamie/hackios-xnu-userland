@@ -3315,7 +3315,7 @@ diff -ruN -x *.rej -x *.orig -x Oops* -x __pycache__ -x air -x annibale-drm -x c
 +osmesa_surface_resource(struct pipe_screen *screen, uint32_t surface)
 +{
 +#ifdef GALLIUM_FREEDRENO
-+   struct annibale_drm_surface s = { .surface = surface };
++   struct ace6_drm_surface s = { .surface = surface };
 +   struct pipe_resource templ = {
 +      .target = PIPE_TEXTURE_2D,
 +      .format = PIPE_FORMAT_B8G8R8A8_UNORM,
@@ -3325,7 +3325,7 @@ diff -ruN -x *.rej -x *.orig -x Oops* -x __pycache__ -x air -x annibale-drm -x c
 +   };
 +   struct winsys_handle handle = { .type = WINSYS_HANDLE_TYPE_FD };
 +
-+   if (gpu_fd < 0 || annibale_drm_surface(gpu_fd, &s) != 0)
++   if (gpu_fd < 0 || ace6_drm_surface(gpu_fd, &s) != 0)
 +      return NULL;
 +   if (s.pixel_format != 0x42475241 /* 'BGRA' */ || s.planes != 0)
 +      return NULL;

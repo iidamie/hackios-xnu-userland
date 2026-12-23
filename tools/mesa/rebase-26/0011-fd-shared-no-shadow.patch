@@ -39,7 +39,7 @@ freed memory reused by the process's own allocator: ObjC selector fragments
 blocksize, so 355 pins a single-channel 8-bit format while 192 and 38 do not.
 The row is the mapped box's, not the resource's: u_surface.c:231 takes the box
 from the caller, and both AIR read-backs pass the region the client asked for
-(air_metal.c:1652 and :1745, from annibalemetal_texture.inc:140-142 and
+(air_metal.c:1652 and :1745, from ace6_metal_texture.inc:140-142 and
 :165-168), so the resource can be much wider than any of the three lengths.
 None of the three divides 32768, the buffer size those copies run against, so
 bytesPerRow and the row length are not the same quantity and the buffer size only

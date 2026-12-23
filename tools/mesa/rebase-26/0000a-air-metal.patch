@@ -24,7 +24,7 @@ index b04379b..1c8b048 100644
 +
 +# libannibaleair: the same path air_run takes -- a Metal shader through the AIR frontend
 +# into a compute state and a grid on the Adreno -- as a shared library, for the Metal
-+# driver in userland/src/annibalemetal.m. Its contract is src/compiler/air/air_metal.h and
++# driver in userland/src/ace6_metal.m. Its contract is src/compiler/air/air_metal.h and
 +# mentions nothing of Mesa; this is only where it is built, beside air_run and for the
 +# same reason, that libgallium exists here and not where the frontend is read. The
 +# dependencies are deliberately air_run's: a driver that links this gets the path the

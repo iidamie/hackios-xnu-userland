@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 
 source = (Path(__file__).resolve().parents[1] /
-          'userland/src/metal/annibalemetal_completion.inc').read_text(encoding='utf8')
+          'userland/src/metal/ace6_metal_completion.inc').read_text(encoding='utf8')
 table = source[source.index('#define RW_SURFACE_WRITES_INITIAL'):source.index('static dispatch_queue_t')]
 adapter = table.rindex('static bool', 0, table.index('rw_surface_commit_mark'))
 table = table[:adapter] + table[table.index('/* Called under rw_completion_lock', adapter):]

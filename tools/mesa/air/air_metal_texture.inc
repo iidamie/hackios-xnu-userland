@@ -91,7 +91,7 @@ rwa_buffer_set_mirror(struct rwa_buffer *buffer, void *mirror)
 #include <errno.h>
 #include <sys/ioccom.h>
 
-struct annibale_memory_request {
+struct ace6_memory_request {
    uint64_t address, size;
    uint32_t handle, pad;
 };
@@ -166,10 +166,10 @@ rwa_buffer_from_memory(struct rwa_device *device, void *bytes, size_t size, char
       say(why, why_size, "buffer mapping wraps the address space");
       return NULL;
    }
-   struct annibale_memory_request request = { (uint64_t)(uintptr_t)bytes, mapped, 0, 0 };
+   struct ace6_memory_request request = { (uint64_t)(uintptr_t)bytes, mapped, 0, 0 };
    struct winsys_handle whandle = { .type = WINSYS_HANDLE_TYPE_KMS, .stride = (unsigned)size,
                                     .size = mapped };
-   if (rwa_drm_ioctl(-1, _IOWR('d', 0x7c, struct annibale_memory_request), &request) != 0) {
+   if (rwa_drm_ioctl(-1, _IOWR('d', 0x7c, struct ace6_memory_request), &request) != 0) {
       /* what kind of memory the kernel would not wire: its region, protection, tag and sharing */
       int error = errno;
       vm_address_t at = (vm_address_t)(uintptr_t)bytes;

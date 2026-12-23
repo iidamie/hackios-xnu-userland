@@ -884,8 +884,7 @@ ca_set_display_heartbeat(const char *args)
 	if (rate > 60 && rate <= 240) {
 		char hz[16];
 		uint64_t measured = 0;
-		if (rate == 120 && getenv("CA_HEARTBEAT_RATE") == NULL &&
-		    ca_boot_refresh_rate(args, "fb_scan=", 1, 1) == 1) {
+		if (rate == 120 && getenv("CA_HEARTBEAT_RATE") == NULL) {
 			const uint64_t interval = ca_panel_interval();
 			/* Preserve the exact integer default when the kernel fell back to nominal timing. */
 			if (interval != (1ULL << 32) / rate && interval >= (1ULL << 32) / 123 &&

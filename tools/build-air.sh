@@ -30,7 +30,7 @@ if [[ $(cat "$pkg/.annibale-patches") != "$hash" ]]; then
     exit 1
 fi
 cp -r "$sources/air"/. "$pkg/src/compiler/air/"
-cp -r "$sources/annibale-drm"/. "$pkg/src/annibale-drm/"
+cp -r "$sources/ace6-drm"/. "$pkg/src/ace6-drm/"
 cp "${AIR_CROSS:-$sources/ios26.cross}" direct.cross
 mesa_options=(
     --wrap-mode=nofallback

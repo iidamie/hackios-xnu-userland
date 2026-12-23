@@ -23,7 +23,7 @@ if [[ ${ACE6_PIPELINE_REPLAY_LOG:-0} == 1 ]]; then
     definitions+=(-DACE6_PIPELINE_REPLAY_LOG)
 fi
 flags=(-target arm64e-apple-ios26.0 -isysroot "$sdk" -fuse-ld="$ld" -fno-objc-arc -fblocks -Werror=unsequenced -Wl,-adhoc_codesign -framework Foundation -framework IOKit -framework Metal -lobjc)
-metal=(-O1 annibalemetal.m annibaledrawable.m)
+metal=(-O1 ace6_metal.m ace6_drawable.m)
 "$cc" "${flags[@]}" "${definitions[@]}" "${metal[@]}" -dynamiclib -install_name /hakios/lib/libannibalemetal.dylib -o "$out/libannibalemetal.dylib"
 "$cc" "${flags[@]}" "${definitions[@]}" "${metal[@]}" -bundle -o "$out/AnnibaleMetal.bundle/AnnibaleMetal"
 "$cc" "${flags[@]}" -Os -framework UIKit sb_metal_experiment.m -dynamiclib -install_name /hakios/lib/libannibale-sbmetal-experiment.dylib -o "$out/libannibale-sbmetal-experiment.dylib"

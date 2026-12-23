@@ -86,7 +86,7 @@ void rwa_buffer_set_mirror(struct rwa_buffer *buffer, void *mirror);
 struct rwa_buffer *rwa_buffer_from_memory(struct rwa_device *device, void *bytes, size_t size,
 					  char *why, size_t why_size);
 
-/* A buffer backed directly by a shareable IOSurface (kAnnibaleSurface / drmPrimeFDToHandle). */
+/* A buffer backed directly by a shareable IOSurface (kAce6Surface / drmPrimeFDToHandle). */
 struct rwa_buffer *rwa_buffer_from_surface(struct rwa_device *device, int surface_id, size_t size,
 					   char *why, size_t why_size);
 

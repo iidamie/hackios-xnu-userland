@@ -14,11 +14,11 @@
 
 #include "air_metal_reflection.h"
 /* Keep the fixture subclasses distinct from the classes in a dynamically loaded driver. */
-#define AnnibaleMetalComputeReflection AnnibaleMetalTestComputeReflection
-#define AnnibaleMetalRenderReflection AnnibaleMetalTestRenderReflection
-#include "annibalemetal_reflection.inc"
-#undef AnnibaleMetalRenderReflection
-#undef AnnibaleMetalComputeReflection
+#define Ace6MetalComputeReflection Ace6MetalTestComputeReflection
+#define Ace6MetalRenderReflection Ace6MetalTestRenderReflection
+#include "ace6_metal_reflection.inc"
+#undef Ace6MetalRenderReflection
+#undef Ace6MetalComputeReflection
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "native reflection:%d: %s\n", __LINE__, #x); return 1; } } while (0)
 

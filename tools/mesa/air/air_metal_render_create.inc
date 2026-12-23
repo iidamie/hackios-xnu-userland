@@ -177,7 +177,7 @@ vertex_reads_attributes(nir_shader *vs)
  * WHERE THESE NUMBERS COME FROM, and it is two sources that do not share a copy:
  *
  *   1. Apple's own MTLRenderPipeline.h for this release, which is on the build machine
- *      and not in this tree. userland/src/annibalemetal.m compiles against it and
+ *      and not in this tree. userland/src/metal/ace6_metal.m compiles against it and
  *      _Static_asserts every value this table assumes, so a disagreement is a BUILD
  *      FAILURE of the driver rather than a wrong picture. (The same declarations are
  *      byte for byte identical in every iOS SDK from 10.3 to 16.5 and in macOS 13.3's,
@@ -201,7 +201,7 @@ vertex_reads_attributes(nir_shader *vs)
  * THE SHAPE OF THE TWO STRUCTS THE METAL DRIVER TYPES OUT BY HAND, stated here as
  * numbers so that an edit to one side alone fails to build on that side.
  *
- * The same four numbers are asserted in userland/src/annibalemetal.m against ITS
+ * The same four numbers are asserted in userland/src/metal/ace6_metal.m against ITS
  * definitions. Neither file can see the other's structs, so this is not a comparison --
  * it is two independent statements of one agreement, which is the most a hand-copied
  * struct admits of. This port has paid twice for getting it wrong: a primitive type that
@@ -222,12 +222,12 @@ static_assert(sizeof(struct rwa_color_blend) == 32 &&
                  offsetof(struct rwa_render_shape, color_blend) == 792 &&
                  offsetof(struct rwa_render_shape, color_blend_count) == 1048 &&
                  offsetof(struct rwa_render_shape, opengl_mode_enabled) == 1052,
-              "struct rwa_render_shape is not the shape annibalemetal.m asserts: a field "
+              "struct rwa_render_shape is not the shape ace6_metal.m asserts: a field "
               "was added in the middle, or only one of the two copies was rebuilt");
 static_assert(sizeof(struct rwa_render_info) == 116 &&
                  offsetof(struct rwa_render_info, vertex_argbuf_mask) == 100 &&
                  offsetof(struct rwa_render_info, blend_enabled_mask) == 108,
-              "struct rwa_render_info is not the shape annibalemetal.m asserts, and this "
+              "struct rwa_render_info is not the shape ace6_metal.m asserts, and this "
               "one the LIBRARY writes into: a driver with a shorter one is overrun");
 static_assert(sizeof(struct rwa_draw) == 368 &&
                  offsetof(struct rwa_draw, resolve_yinvert_mask) == 324 &&
@@ -240,7 +240,7 @@ static_assert(sizeof(struct rwa_draw) == 368 &&
                  offsetof(struct rwa_draw, depth_bias) == 352 &&
                  offsetof(struct rwa_draw, depth_bias_slope_scale) == 356 &&
                  offsetof(struct rwa_draw, depth_bias_clamp) == 360,
-              "struct rwa_draw is not the shape annibalemetal.m asserts: pass state was "
+              "struct rwa_draw is not the shape ace6_metal.m asserts: pass state was "
               "inserted in the middle, or only one of the two copies was rebuilt");
 
 #include "air_metal_blend_tables.inc"

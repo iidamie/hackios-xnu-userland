@@ -8,8 +8,8 @@ index e887ec5..0c47d4b 100644
  
 +#ifdef __APPLE__
 +   /* (what comes in here is an IOSurface, and the "file descriptor" its ID) */
-+   struct annibale_drm_surface surface = { .surface = fd };
-+   size = annibale_drm_surface(dev->fd, &surface) ? 0 : surface.size;
++   struct ace6_drm_surface surface = { .surface = fd };
++   size = ace6_drm_surface(dev->fd, &surface) ? 0 : surface.size;
 +#else
     /* lseek() to get bo size */
     size = lseek(fd, 0, SEEK_END);
@@ -23,7 +23,7 @@ index e887ec5..0c47d4b 100644
  
     if (bo->map)
 +#ifdef __APPLE__
-+      annibale_drm_unmap(bo->dev->fd, bo->handle, bo->map);
++      ace6_drm_unmap(bo->dev->fd, bo->handle, bo->map);
 +#else
        os_munmap(bo->map, bo->size);
 +#endif
@@ -35,8 +35,8 @@ index e887ec5..0c47d4b 100644
        return NULL;
     }
 +#ifdef __APPLE__
-+   /* no mmap() on a device here: the kernel's driver maps the buffer (src/annibale-drm) */
-+   return annibale_drm_map(bo->dev->fd, bo->handle, bo->size);
++   /* no mmap() on a device here: the kernel's driver maps the buffer (src/ace6-drm) */
++   return ace6_drm_map(bo->dev->fd, bo->handle, bo->size);
 +#else
     return os_mmap(0, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED,
                    bo->dev->fd, offset);

@@ -62,17 +62,18 @@ int main(void)
     check("fb_hz=120", true, "90", "90");
     check("fb_hz=120 caenv=CA_HEARTBEAT_RATE=80", true, "90", "80");
     check("fb_hz=120 caenv=CA_HEARTBEAT_RATE=80", false, NULL, "80");
-    check("fb_hz=120 fb_scan=1", true, NULL, "120");
+    check("fb_hz=120", true, NULL, "120");
     panel_interval = (1ULL << 32) / 120;
     check("fb_hz=120 fb_ca_hz=120 fb_scan=1", true, NULL, "120");
     panel_interval = (8284557ULL << 32) / 1000000000;
-    check("fb_hz=120 fb_scan=1", true, NULL, "120.706516");
-    check("fb_hz=120 fb_scan=0", true, NULL, "120");
+    check("fb_hz=120", true, NULL, "120.706516");
     check("fb_hz=120 fb_ca_hz=90 fb_scan=1", true, NULL, "90");
     check("fb_hz=120 fb_scan=1", true, "119.8", "119.8");
     check("fb_hz=120 fb_scan=1 caenv=CA_HEARTBEAT_RATE=119.9", true, NULL, "119.9");
     panel_interval = (1ULL << 32) / 60;
     check("fb_hz=120 fb_scan=1", true, NULL, "120");
+    panel_interval = (1ULL << 32) / 120;
+    check("fb_hz=120 fb_scan=0", true, NULL, "120");
     puts("Display heartbeat defaults, validation, scope and overrides passed");
 }
 '''

@@ -9,10 +9,10 @@ index 5f19ef9..0e39110 100644
 -if dep_libdrm.found()
 +if host_machine.system() == 'darwin' and with_gallium_freedreno
 +  # No DRM on this system: freedreno's requests go to the kernel's driver through a stand-in
-+  # for libdrm (src/annibale-drm, put there by Darwin on annibale's tools/mk-mesa.sh; its one
++  # for libdrm (src/ace6-drm, put there by Darwin on annibale's tools/mk-mesa.sh; its one
 +  # source file is built with freedreno's drm layer, src/freedreno/drm).
 +  dep_libdrm = declare_dependency(
-+    include_directories : include_directories('src/annibale-drm'),
++    include_directories : include_directories('src/ace6-drm'),
 +    link_args : ['-framework', 'IOKit', '-framework', 'CoreFoundation'],
 +  )
 +elif dep_libdrm.found()
@@ -28,7 +28,7 @@ index d2baf58..193e0d4 100644
  )
  libfreedreno_drm_files += libfreedreno_drm_msm_files
 +if host_machine.system() == 'darwin'
-+  libfreedreno_drm_files += files('../../annibale-drm/annibale_drm.c')
++  libfreedreno_drm_files += files('../../ace6-drm/ace6_drm.c')
 +endif
  
  libfreedreno_drm_virtio_files = files(
