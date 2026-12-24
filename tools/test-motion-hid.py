@@ -26,6 +26,7 @@ FIXTURE = r'''
 typedef int os_unfair_lock;
 typedef const void *CFAllocatorRef;
 typedef void *IOHIDServiceClientRef;
+typedef void *IOHIDEventSystemClientRef;
 struct service { atomic_llong report_interval; uint32_t motion_type; };
 struct event { uint64_t stamp; double xyz[3]; unsigned type; bool builtin, accel_field; };
 typedef struct event *IOHIDEventRef;
@@ -37,6 +38,7 @@ static bool v2_supported = true;
 static unsigned v2_requests;
 static int mock_ioctl(int fd, unsigned long request, void *update) {
     assert(fd == 10);
+    if (request == ACE6_SENSORS_WAIT_BATCH) { errno = ENOTTY; return -1; }
     if (request == ACE6_SENSORS_WAIT_MOTION_V2) {
         v2_requests++;
         if (!v2_supported) { errno = ENOTTY; return -1; }
@@ -115,7 +117,11 @@ int main(void) {
     clock_us += 3000000;
     assert(!motion_hid_copy_event(NULL, &accel, NULL, ACE6_HID_ACCEL, NULL, 0));
     motion_hid_update(stream, &(struct ace6_motion_snapshot_v2){0});
-    assert(!stream->last_sent && !motion_hid_copy_event(NULL, &accel, NULL, ACE6_HID_ACCEL, NULL, 0));
+    assert(stream->last_sent == 800000 && !motion_hid_copy_event(NULL, &accel, NULL, ACE6_HID_ACCEL, NULL, 0));
+    sample.sample.received_at = 940000;
+    accept = true;
+    motion_hid_update(stream, &sample);
+    assert(dispatched == 2 && !motion_hid_copy_event(NULL, &accel, NULL, ACE6_HID_ACCEL, NULL, 0));
     sample.sample.received_at = clock_us;
     sample.sample.sensor_xyz_milli[0] = -1250;
     IOHIDEventRef gyro = motion_hid_event(ACE6_MOTION_GYRO, &sample);
@@ -132,9 +138,28 @@ int main(void) {
     assert(dispatched == 3 && made.type == 21 && made.builtin && !made.accel_field);
     assert(fabs(made.xyz[0] + 29.14) < 0.001);
     assert(motion_hid_copy_event(NULL, &mag, NULL, ACE6_HID_MAG, NULL, 0) == &made);
+    sample.sample.received_at--;
+    motion_hid_update(stream, &sample);
+    assert(dispatched == 3);
+    assert(motion_hid_copy_event(NULL, &mag, NULL, ACE6_HID_MAG, NULL, 0)->stamp == clock_us);
 
     _Static_assert(sizeof(struct ace6_motion_update) == 104, "motion-06 ABI must remain stable");
     bool legacy = false;
+    struct ace6_motion_batch batch = {0};
+    struct ace6_motion_batch_stream *channel = &batch.streams[ACE6_MOTION_ACCEL];
+    channel->discontinuity = 1;
+    channel->count = 2;
+    for (unsigned i = 0; i < channel->count; i++) {
+        channel->frames[i].snapshot.sample.received_at = clock_us;
+        channel->frames[i].snapshot.sample.sequence = 10 + i;
+        channel->frames[i].sampled_at = clock_us - 30000 + 10000 * i;
+    }
+    atomic_store(&accel.report_interval, 5000);
+    bool mag_attempted = true;
+    motion_hid_drain(NULL, &batch, &mag_attempted);
+    assert(dispatched == 5 && made.stamp == clock_us - 20000);
+    assert(motion_hid_copy_event(NULL, &accel, NULL, ACE6_HID_ACCEL, NULL, 0)->stamp == clock_us - 20000);
+    assert(motion_hid_read_batch(10, &batch) != 0 && errno == ENOTTY);
     struct ace6_motion_update_v2 update = {0};
     assert(motion_hid_wait(10, &update, &legacy) == 0 && !legacy && update.revision == 1);
     assert(update.streams[ACE6_MOTION_MAG].sample.sequence == 1);
@@ -155,7 +180,15 @@ with tempfile.TemporaryDirectory() as directory:
     first = motion.index('enum { ACE6_HID_ACCEL')
     last = motion.index('static void\nmotion_hid_register')
     path = directory / 'motion.c'
-    path.write_text(FIXTURE + motion[first:last] + CHECKS)
+    publish = motion.index('static void' + chr(10) + 'motion_hid_publish')
+    run = motion.index('static void *' + chr(10) + 'motion_hid_run')
+    register_stub = '''static void motion_hid_register(IOHIDEventSystemClientRef client, unsigned index) {
+    (void)client;
+    (void)index;
+    assert(false);
+}
+'''
+    path.write_text(FIXTURE + motion[first:last] + register_stub + motion[publish:run] + CHECKS)
     exe = directory / 'motion'
     subprocess.run(['clang', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
                     '-I', str(directory), '-I', str(ABI), str(path), '-lm', '-o', str(exe)], check=True)

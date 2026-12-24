@@ -26,6 +26,7 @@ static struct motion_hid_stream {
 	struct ace6_motion_snapshot_v2 sample;
 	IOHIDServiceClientRef service;
 	struct service *properties;
+	uint64_t last_sample;
 	uint64_t last_sent;
 	unsigned sent;
 } motion_hid_streams[ACE6_MOTION_STREAMS];
@@ -73,11 +74,15 @@ motion_hid_update(struct motion_hid_stream *stream, const struct ace6_motion_sna
 	os_unfair_lock_lock(&motion_hid_lock);
 	const uint64_t previous = stream->sample.sample.received_at;
 	const uint32_t sequence = stream->sample.sample.sequence;
+	const uint64_t stamp = sample->sample.received_at;
+	if (stamp && stamp < stream->last_sample) {
+		os_unfair_lock_unlock(&motion_hid_lock);
+		return;
+	}
 	stream->sample = *sample;
+	if (stamp) stream->last_sample = stamp;
 	os_unfair_lock_unlock(&motion_hid_lock);
 
-	const uint64_t stamp = sample->sample.received_at;
-	if (stamp == 0) stream->last_sent = 0;
 	if (stream->service == NULL || (stamp == previous && sample->sample.sequence == sequence) ||
 	    !motion_hid_fresh(stamp, mach_absolute_time())) return;
 	const long long interval = atomic_load_explicit(&stream->properties->report_interval, memory_order_relaxed);
@@ -118,6 +123,16 @@ motion_hid_wait(int fd, struct ace6_motion_update_v2 *update, bool *legacy)
 	return error;
 }
 
+static int
+motion_hid_read_batch(int fd, struct ace6_motion_batch *batch)
+{
+	int error;
+	do {
+		error = ioctl(fd, ACE6_SENSORS_WAIT_BATCH, batch);
+	} while (error != 0 && errno == EINTR);
+	return error;
+}
+
 static void
 motion_hid_register(IOHIDEventSystemClientRef client, unsigned index)
 {
@@ -125,6 +140,34 @@ motion_hid_register(IOHIDEventSystemClientRef client, unsigned index)
 	stream->service = make_input_service(client, motion_sensors[index].name, 0xff00, motion_sensors[index].usage,
 	    false, index != ACE6_MOTION_MAG, motion_sensors[index].type, &stream->properties);
 	if (stream->service == NULL) say("ace6-motion-hid: could not register %s\n", motion_sensors[index].name);
+}
+
+static void
+motion_hid_publish(IOHIDEventSystemClientRef client, unsigned index, const struct ace6_motion_snapshot_v2 *sample,
+    bool *mag_attempted)
+{
+	if (index == ACE6_MOTION_MAG && !*mag_attempted && motion_hid_fresh(sample->sample.received_at, mach_absolute_time())) {
+		motion_hid_register(client, index);
+		*mag_attempted = true;
+	}
+	motion_hid_update(&motion_hid_streams[index], sample);
+}
+
+static void
+motion_hid_drain(IOHIDEventSystemClientRef client, const struct ace6_motion_batch *batch, bool *mag_attempted)
+{
+	for (unsigned i = 0; i < ACE6_MOTION_STREAMS; i++) {
+		const struct ace6_motion_batch_stream *channel = &batch->streams[i];
+		if (channel->discontinuity) {
+			motion_hid_update(&motion_hid_streams[i], &(struct ace6_motion_snapshot_v2){ 0 });
+		}
+		for (unsigned j = 0; j < channel->count && j < ACE6_MOTION_BATCH_SIZE; j++) {
+			const struct ace6_motion_frame *frame = &channel->frames[j];
+			struct ace6_motion_snapshot_v2 sample = frame->snapshot;
+			if (frame->sampled_at) sample.sample.received_at = frame->sampled_at;
+			motion_hid_publish(client, i, &sample, mag_attempted);
+		}
+	}
 }
 
 static void *
@@ -144,8 +187,14 @@ motion_hid_run(void *context)
 	}
 
 	struct ace6_motion_update_v2 update = { 0 };
+	struct ace6_motion_batch batch = { 0 };
+	for (unsigned i = 0; i < ACE6_MOTION_STREAMS; i++) {
+		batch.streams[i].cursor = ACE6_MOTION_CURSOR_LATEST;
+	}
+	int error = motion_hid_read_batch(fd, &batch);
+	const bool using_batch = error == 0;
 	bool legacy = false;
-	if (motion_hid_wait(fd, &update, &legacy) != 0) {
+	if (!using_batch && (errno != ENOTTY || motion_hid_wait(fd, &update, &legacy) != 0)) {
 		say("ace6-motion-hid: cannot read sensor interface: %s\n", strerror(errno));
 		close(fd);
 		return NULL;
@@ -155,15 +204,17 @@ motion_hid_run(void *context)
 		motion_hid_register(client, i);
 	}
 	bool mag_attempted = false;
-	do {
-		if (!mag_attempted && motion_hid_fresh(update.streams[ACE6_MOTION_MAG].sample.received_at, mach_absolute_time())) {
-			motion_hid_register(client, ACE6_MOTION_MAG);
-			mag_attempted = true;
-		}
-		for (unsigned i = 0; i < ACE6_MOTION_STREAMS; i++) {
-			motion_hid_update(&motion_hid_streams[i], &update.streams[i]);
-		}
-	} while (motion_hid_wait(fd, &update, &legacy) == 0);
+	if (using_batch) {
+		do {
+			motion_hid_drain(client, &batch, &mag_attempted);
+		} while (motion_hid_read_batch(fd, &batch) == 0);
+	} else {
+		do {
+			for (unsigned i = 0; i < ACE6_MOTION_STREAMS; i++) {
+				motion_hid_publish(client, i, &update.streams[i], &mag_attempted);
+			}
+		} while (motion_hid_wait(fd, &update, &legacy) == 0);
+	}
 	for (unsigned i = 0; i < ACE6_MOTION_STREAMS; i++) {
 		struct motion_hid_stream *stream = &motion_hid_streams[i];
 		if (stream->service != NULL) {
