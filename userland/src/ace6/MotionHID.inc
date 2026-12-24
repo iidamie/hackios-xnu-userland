@@ -1,13 +1,26 @@
 /* SSC raw motion bridge. HID usages, event fields and units follow K90
- * input26_service.c (9b525ef), Copyright (c) 2026 OOSEX GANG, MIT.
+ * input26_service.c and input26_mag.c (9b525ef), Copyright (c) 2026 OOSEX GANG, MIT.
  */
 #include "ace6_sensors.h"
 #include <sys/ioctl.h>
 
 extern IOHIDEventRef IOHIDEventCreateAccelerometerEvent(CFAllocatorRef, uint64_t, double, double, double, uint32_t);
 extern IOHIDEventRef IOHIDEventCreateGyroEvent(CFAllocatorRef, uint64_t, double, double, double, uint32_t);
+extern IOHIDEventRef IOHIDEventCreateCompassEvent(CFAllocatorRef, uint64_t, double, double, double, uint32_t);
 
-enum { ACE6_HID_ACCEL = 13, ACE6_HID_GYRO = 20 };
+enum { ACE6_HID_ACCEL = 13, ACE6_HID_GYRO = 20, ACE6_HID_MAG = 21 };
+
+static const struct {
+	const char *name, *log_name;
+	int usage;
+	uint32_t type;
+	double scale;
+	IOHIDEventRef (*create)(CFAllocatorRef, uint64_t, double, double, double, uint32_t);
+} motion_sensors[ACE6_MOTION_STREAMS] = {
+	[ACE6_MOTION_ACCEL] = { "Ace 6 accelerometer", "accel", 3, ACE6_HID_ACCEL, -1.0 / 9806.65, IOHIDEventCreateAccelerometerEvent },
+	[ACE6_MOTION_GYRO] = { "Ace 6 gyroscope", "gyro", 9, ACE6_HID_GYRO, 1.0 / 1000.0, IOHIDEventCreateGyroEvent },
+	[ACE6_MOTION_MAG] = { "Ace 6 magnetometer", "mag", 10, ACE6_HID_MAG, 1.0 / 1000.0, IOHIDEventCreateCompassEvent },
+};
 
 static struct motion_hid_stream {
 	struct ace6_motion_snapshot_v2 sample;
@@ -25,16 +38,15 @@ motion_hid_fresh(uint64_t timestamp, uint64_t now)
 }
 
 static IOHIDEventRef
-motion_hid_event(uint32_t type, const struct ace6_motion_snapshot_v2 *sample)
+motion_hid_event(unsigned index, const struct ace6_motion_snapshot_v2 *sample)
 {
-	const bool accel = type == ACE6_HID_ACCEL;
-	const double scale = accel ? -1.0 / 9806.65 : 1.0 / 1000.0;
+	const double scale = motion_sensors[index].scale;
 	const int32_t *xyz = sample->sample.sensor_xyz_milli;
-	IOHIDEventRef event = (accel ? IOHIDEventCreateAccelerometerEvent : IOHIDEventCreateGyroEvent)(
+	IOHIDEventRef event = motion_sensors[index].create(
 	    NULL, sample->sample.received_at, xyz[0] * scale, xyz[1] * scale, xyz[2] * scale, 0);
 	if (event != NULL) {
 		IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
-		if (accel) IOHIDEventSetIntegerValue(event, 0xd0003, 0);
+		if (index == ACE6_MOTION_ACCEL) IOHIDEventSetIntegerValue(event, 0xd0003, 0);
 	}
 	return event;
 }
@@ -45,11 +57,14 @@ motion_hid_copy_event(__unused void *target, void *refcon, __unused IOHIDService
 {
 	const struct service *state = refcon;
 	if (type != state->motion_type) return NULL;
-	unsigned index = type == ACE6_HID_ACCEL ? ACE6_MOTION_ACCEL : ACE6_MOTION_GYRO;
-	os_unfair_lock_lock(&motion_hid_lock);
-	struct ace6_motion_snapshot_v2 sample = motion_hid_streams[index].sample;
-	os_unfair_lock_unlock(&motion_hid_lock);
-	return motion_hid_fresh(sample.sample.received_at, mach_absolute_time()) ? motion_hid_event(type, &sample) : NULL;
+	for (unsigned index = 0; index < ACE6_MOTION_STREAMS; index++) {
+		if (type != motion_sensors[index].type) continue;
+		os_unfair_lock_lock(&motion_hid_lock);
+		struct ace6_motion_snapshot_v2 sample = motion_hid_streams[index].sample;
+		os_unfair_lock_unlock(&motion_hid_lock);
+		return motion_hid_fresh(sample.sample.received_at, mach_absolute_time()) ? motion_hid_event(index, &sample) : NULL;
+	}
+	return NULL;
 }
 
 static void
@@ -68,26 +83,48 @@ motion_hid_update(struct motion_hid_stream *stream, const struct ace6_motion_sna
 	const long long interval = atomic_load_explicit(&stream->properties->report_interval, memory_order_relaxed);
 	if (interval == 0 || (stream->last_sent && stamp <= stream->last_sent) ||
 	    (interval > 0 && stream->last_sent && micros(stamp - stream->last_sent) < (uint64_t)interval)) return;
-	IOHIDEventRef event = motion_hid_event(stream->properties->motion_type, sample);
+	unsigned index = (unsigned)(stream - motion_hid_streams);
+	IOHIDEventRef event = motion_hid_event(index, sample);
 	if (event == NULL) return;
 	bool sent = IOHIDVirtualServiceClientDispatchEvent(stream->service, event);
 	CFRelease(event);
 	if (sent) {
 		stream->last_sent = stamp;
 		if (++stream->sent == 1) {
-			say("ace6-motion-hid: first %s event sent\n", stream->properties->motion_type == ACE6_HID_ACCEL ? "accel" : "gyro");
+			say("ace6-motion-hid: first %s event sent\n", motion_sensors[index].log_name);
 		}
 	}
 }
 
 static int
-motion_hid_wait(int fd, struct ace6_motion_update *update)
+motion_hid_wait(int fd, struct ace6_motion_update_v2 *update, bool *legacy)
 {
 	int error;
+	if (!*legacy) {
+		do {
+			error = ioctl(fd, ACE6_SENSORS_WAIT_MOTION_V2, update);
+		} while (error != 0 && errno == EINTR);
+		if (error == 0 || errno != ENOTTY) return error;
+		*legacy = true;
+	}
+	struct ace6_motion_update old = { .revision = update->revision };
 	do {
-		error = ioctl(fd, ACE6_SENSORS_WAIT_MOTION, update);
+		error = ioctl(fd, ACE6_SENSORS_WAIT_MOTION, &old);
 	} while (error != 0 && errno == EINTR);
+	if (error == 0) {
+		update->revision = old.revision;
+		memcpy(update->streams, old.streams, sizeof(old.streams));
+	}
 	return error;
+}
+
+static void
+motion_hid_register(IOHIDEventSystemClientRef client, unsigned index)
+{
+	struct motion_hid_stream *stream = &motion_hid_streams[index];
+	stream->service = make_input_service(client, motion_sensors[index].name, 0xff00, motion_sensors[index].usage,
+	    false, index != ACE6_MOTION_MAG, motion_sensors[index].type, &stream->properties);
+	if (stream->service == NULL) say("ace6-motion-hid: could not register %s\n", motion_sensors[index].name);
 }
 
 static void *
@@ -106,36 +143,27 @@ motion_hid_run(void *context)
 		return NULL;
 	}
 
-	struct ace6_motion_update update = { 0 };
-	if (motion_hid_wait(fd, &update) != 0) {
+	struct ace6_motion_update_v2 update = { 0 };
+	bool legacy = false;
+	if (motion_hid_wait(fd, &update, &legacy) != 0) {
 		say("ace6-motion-hid: cannot read sensor interface: %s\n", strerror(errno));
 		close(fd);
 		return NULL;
 	}
 
-	static const struct {
-		const char *name;
-		int usage;
-		uint32_t type;
-	} sensors[ACE6_MOTION_STREAMS] = {
-		[ACE6_MOTION_ACCEL] = { "Ace 6 accelerometer", 3, ACE6_HID_ACCEL },
-		[ACE6_MOTION_GYRO] = { "Ace 6 gyroscope", 9, ACE6_HID_GYRO },
-	};
-	bool registered = false;
-	for (unsigned i = 0; i < ACE6_MOTION_STREAMS; i++) {
-		struct motion_hid_stream *stream = &motion_hid_streams[i];
-		stream->service = make_input_service(client, sensors[i].name, 0xff00, sensors[i].usage,
-		    false, sensors[i].type, &stream->properties);
-		registered |= stream->service != NULL;
-		if (stream->service == NULL) say("ace6-motion-hid: could not register %s\n", sensors[i].name);
+	for (unsigned i = 0; i < ACE6_MOTION_INERTIAL_STREAMS; i++) {
+		motion_hid_register(client, i);
 	}
-	if (registered) {
-		do {
-			for (unsigned i = 0; i < ACE6_MOTION_STREAMS; i++) {
-				motion_hid_update(&motion_hid_streams[i], &update.streams[i]);
-			}
-		} while (motion_hid_wait(fd, &update) == 0);
-	}
+	bool mag_attempted = false;
+	do {
+		if (!mag_attempted && motion_hid_fresh(update.streams[ACE6_MOTION_MAG].sample.received_at, mach_absolute_time())) {
+			motion_hid_register(client, ACE6_MOTION_MAG);
+			mag_attempted = true;
+		}
+		for (unsigned i = 0; i < ACE6_MOTION_STREAMS; i++) {
+			motion_hid_update(&motion_hid_streams[i], &update.streams[i]);
+		}
+	} while (motion_hid_wait(fd, &update, &legacy) == 0);
 	for (unsigned i = 0; i < ACE6_MOTION_STREAMS; i++) {
 		struct motion_hid_stream *stream = &motion_hid_streams[i];
 		if (stream->service != NULL) {

@@ -10,11 +10,13 @@ SOURCE = ROOT / 'userland/src/ace6/MotionHID.inc'
 
 FIXTURE = r'''
 #include <assert.h>
+#include <errno.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <string.h>
 #include "ace6_sensors.h"
 #define __unused __attribute__((unused))
 #define FIELD_IS_BUILT_IN 4
@@ -31,6 +33,25 @@ static struct event made;
 static uint64_t clock_us = 1000000;
 static unsigned dispatched;
 static bool accept = true;
+static bool v2_supported = true;
+static unsigned v2_requests;
+static int mock_ioctl(int fd, unsigned long request, void *update) {
+    assert(fd == 10);
+    if (request == ACE6_SENSORS_WAIT_MOTION_V2) {
+        v2_requests++;
+        if (!v2_supported) { errno = ENOTTY; return -1; }
+        struct ace6_motion_update_v2 *motion = update;
+        motion->revision++;
+        motion->streams[ACE6_MOTION_MAG].sample.sequence++;
+        return 0;
+    }
+    assert(request == ACE6_SENSORS_WAIT_MOTION);
+    struct ace6_motion_update *motion = update;
+    motion->revision++;
+    motion->streams[ACE6_MOTION_GYRO].sample.sequence++;
+    return 0;
+}
+#define ioctl mock_ioctl
 static uint64_t mach_absolute_time(void) { return clock_us; }
 static uint64_t micros(uint64_t stamp) { return stamp; }
 static void say(const char *format, ...) { (void)format; }
@@ -45,6 +66,12 @@ static IOHIDEventRef IOHIDEventCreateGyroEvent(CFAllocatorRef a, uint64_t stamp,
     double x, double y, double z, uint32_t options) {
     IOHIDEventCreateAccelerometerEvent(a, stamp, x, y, z, options);
     made.type = 20;
+    return &made;
+}
+static IOHIDEventRef IOHIDEventCreateCompassEvent(CFAllocatorRef a, uint64_t stamp,
+    double x, double y, double z, uint32_t options) {
+    IOHIDEventCreateAccelerometerEvent(a, stamp, x, y, z, options);
+    made.type = 21;
     return &made;
 }
 static void IOHIDEventSetIntegerValue(IOHIDEventRef event, unsigned field, long value) {
@@ -91,10 +118,32 @@ int main(void) {
     assert(!stream->last_sent && !motion_hid_copy_event(NULL, &accel, NULL, ACE6_HID_ACCEL, NULL, 0));
     sample.sample.received_at = clock_us;
     sample.sample.sensor_xyz_milli[0] = -1250;
-    IOHIDEventRef gyro = motion_hid_event(ACE6_HID_GYRO, &sample);
+    IOHIDEventRef gyro = motion_hid_event(ACE6_MOTION_GYRO, &sample);
     assert(gyro->type == 20 && gyro->stamp == clock_us && gyro->builtin && !gyro->accel_field);
     assert(gyro->xyz[0] == -1.25);
-    puts("Motion HID units, timestamps, report intervals, duplicate filtering and invalidation passed");
+
+    struct service mag = { .report_interval = -1, .motion_type = ACE6_HID_MAG };
+    stream = &motion_hid_streams[ACE6_MOTION_MAG];
+    stream->service = stream;
+    stream->properties = &mag;
+    sample.sample.sensor_xyz_milli[0] = -29140;
+    accept = true;
+    motion_hid_update(stream, &sample);
+    assert(dispatched == 3 && made.type == 21 && made.builtin && !made.accel_field);
+    assert(fabs(made.xyz[0] + 29.14) < 0.001);
+    assert(motion_hid_copy_event(NULL, &mag, NULL, ACE6_HID_MAG, NULL, 0) == &made);
+
+    _Static_assert(sizeof(struct ace6_motion_update) == 104, "motion-06 ABI must remain stable");
+    bool legacy = false;
+    struct ace6_motion_update_v2 update = {0};
+    assert(motion_hid_wait(10, &update, &legacy) == 0 && !legacy && update.revision == 1);
+    assert(update.streams[ACE6_MOTION_MAG].sample.sequence == 1);
+    v2_supported = false;
+    update = (struct ace6_motion_update_v2){0};
+    assert(motion_hid_wait(10, &update, &legacy) == 0 && legacy && update.revision == 1);
+    assert(motion_hid_wait(10, &update, &legacy) == 0 && v2_requests == 2 && update.revision == 2);
+    assert(update.streams[ACE6_MOTION_GYRO].sample.sequence == 1 && !update.streams[ACE6_MOTION_MAG].sample.sequence);
+    puts("Motion HID units, timestamps, report intervals, invalidation, and legacy ioctl fallback passed");
 }
 '''
 
@@ -104,7 +153,7 @@ with tempfile.TemporaryDirectory() as directory:
     (directory / 'sys/ioccom.h').write_text('#include <sys/ioctl.h>\n')
     motion = SOURCE.read_text()
     first = motion.index('enum { ACE6_HID_ACCEL')
-    last = motion.index('static int\nmotion_hid_wait')
+    last = motion.index('static void\nmotion_hid_register')
     path = directory / 'motion.c'
     path.write_text(FIXTURE + motion[first:last] + CHECKS)
     exe = directory / 'motion'

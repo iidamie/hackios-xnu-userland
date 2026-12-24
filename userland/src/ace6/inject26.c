@@ -280,7 +280,7 @@ static const struct virtual_service_callbacks motion_callbacks = {
  */
 static IOHIDServiceClientRef
 make_input_service(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display,
-    uint32_t motion_type, struct service **kept)
+    bool require_open, uint32_t motion_type, struct service **kept)
 {
 	struct service *made = calloc(1, sizeof(*made));
 	if (made == NULL) return NULL;
@@ -329,7 +329,7 @@ make_input_service(IOHIDEventSystemClientRef client, const char *product, int pa
 		made->opened = false;
 		service = IOHIDVirtualServiceClientCreateWithCallbacks(client, properties,
 		    motion_type ? &motion_callbacks : &service_callbacks, NULL, made);
-		if (service == NULL) {
+		if (service == NULL || !require_open) {
 			break;
 		}
 		for (int tenths = 0; tenths < 20 && !made->opened; tenths++) {
@@ -350,7 +350,7 @@ static IOHIDServiceClientRef
 make_service_kept(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display,
     struct service **kept)
 {
-	return make_input_service(client, product, page, usage, display, 0, kept);
+	return make_input_service(client, product, page, usage, display, true, 0, kept);
 }
 
 static IOHIDServiceClientRef
