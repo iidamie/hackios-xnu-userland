@@ -65,6 +65,7 @@ static IOHIDServiceClientRef make_service(void *, const char *, int, int, bool s
 static void orientation_start(void *) {}
 static void motion_start(void *) {}
 static void gyro_start(void *) {}
+static bool motion_hid_start(void *) { return false; }
 static void dispatch_semaphore_signal(unsigned) { ++signals; }
 static void script_start(void *, void *) { ++scripts; }
 static void release_all(void *, void *) { ++releases; }
