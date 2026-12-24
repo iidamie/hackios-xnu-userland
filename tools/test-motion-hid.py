@@ -29,12 +29,13 @@ typedef const void *CFAllocatorRef;
 typedef long CFIndex;
 typedef void *IOHIDServiceClientRef;
 typedef void *IOHIDEventSystemClientRef;
-struct service { atomic_llong report_interval; uint32_t motion_type; };
+struct service { atomic_llong report_interval; uint32_t motion_type, motion_usage; };
 struct event { uint64_t stamp; double xyz[3]; unsigned type; bool builtin, accel_field; };
 typedef struct event *IOHIDEventRef;
 static struct event made;
-static uint8_t vendor_report[52];
+static uint8_t vendor_report[100];
 static struct service fusion_properties;
+static struct service compass_properties;
 static uint64_t clock_us = 1000000;
 static unsigned dispatched;
 static bool accept = true;
@@ -70,7 +71,7 @@ static int mock_ioctl(int fd, unsigned long request, void *update) {
 static uint64_t mach_absolute_time(void) { return clock_us; }
 static uint64_t micros(uint64_t stamp) { return stamp; }
 static void say(const char *format, ...) { (void)format; }
-static void CFRelease(void *object) { assert(object == &made || object == &fusion_properties); }
+static void CFRelease(void *object) { assert(object == &made || object == &fusion_properties || object == &compass_properties); }
 static IOHIDEventRef IOHIDEventCreateAccelerometerEvent(CFAllocatorRef a, uint64_t stamp,
     double x, double y, double z, uint32_t options) {
     assert(a == NULL && options == 0);
@@ -91,22 +92,26 @@ static IOHIDEventRef IOHIDEventCreateCompassEvent(CFAllocatorRef a, uint64_t sta
 }
 static IOHIDEventRef IOHIDEventCreateVendorDefinedEvent(CFAllocatorRef a, uint64_t stamp, uint32_t page,
     uint32_t usage, uint32_t version, const uint8_t *report, CFIndex length, uint32_t options) {
-    assert(a == NULL && page == 0xff0c && usage == 5 && !version && !options && length == (CFIndex)sizeof(vendor_report));
-    memcpy(vendor_report, report, sizeof(vendor_report));
+    assert(a == NULL && page == 0xff0c && !version && !options);
+    assert((usage == 5 && length == 52) || (usage == 8 && length == 100));
+    memcpy(vendor_report, report, (size_t)length);
     made = (struct event){ .stamp = stamp, .type = 1 };
     return &made;
 }
 static IOHIDServiceClientRef make_input_service(IOHIDEventSystemClientRef client, const char *product, int page,
     int usage, bool display, bool require_open, uint32_t type, const char *transport, struct service **state) {
     (void)client;
-    assert(product && page == 0xff0c && usage == 5 && !display && !require_open && type == 1);
+    assert(product && page == 0xff0c && (usage == 5 || usage == 8) && !display && !require_open && type == 1);
     assert(strcmp(transport, "SSC") == 0);
-    fusion_properties.motion_type = type;
-    atomic_init(&fusion_properties.report_interval, 1);
-    *state = &fusion_properties;
+    *state = usage == 5 ? &fusion_properties : &compass_properties;
+    (*state)->motion_type = type;
+    (*state)->motion_usage = (uint32_t)usage;
+    atomic_init(&(*state)->report_interval, 1);
     return *state;
 }
-static void IOHIDVirtualServiceClientRemove(IOHIDServiceClientRef service) { assert(service == &fusion_properties); }
+static void IOHIDVirtualServiceClientRemove(IOHIDServiceClientRef service) {
+    assert(service == &fusion_properties || service == &compass_properties);
+}
 static void IOHIDEventSetIntegerValue(IOHIDEventRef event, unsigned field, long value) {
     if (field == FIELD_IS_BUILT_IN) event->builtin = value == 1;
     else { assert(field == 0xd0003 && value == 0); event->accel_field = true; }
@@ -124,6 +129,70 @@ static struct ace6_motion_frame frame(uint64_t ticks, uint64_t stamp, int x, int
         .ssc_ticks = ticks, .flags = ACE6_MOTION_HAS_SSC_TICKS,
         .sample = { .received_at = stamp + 5000, .sensor_xyz_milli = { x, y, z } },
     } };
+}
+
+static void check_compass(void) {
+    const float face_up[4] = {0, 0, 0, 1};
+    struct ace6_compass_snapshot_v1 sample = { .rotation = { .sampled_at = 100000, .status = 3 },
+        .calibration = { .flags = ACE6_MAG_CAL_BIAS | ACE6_MAG_CAL_SCALE | ACE6_MAG_CAL_MATRIX, .status = 3 } };
+    memcpy(sample.rotation.xyzw, face_up, sizeof(face_up));
+    const float bias[3] = {10, 20, -8}, scale[3] = {2, 1, 1}, matrix[9] = {0, 1, 0, 1, 0, 0, 0, 0, -1};
+    memcpy(sample.calibration.bias, bias, sizeof(bias));
+    memcpy(sample.calibration.scale, scale, sizeof(scale));
+    memcpy(sample.calibration.matrix, matrix, sizeof(matrix));
+    sample.raw[ACE6_MOTION_ACCEL].sample.sensor_xyz_milli[2] = 9807;
+    sample.raw[ACE6_MOTION_GYRO].sample.sensor_xyz_milli[0] = 1000;
+    sample.raw[ACE6_MOTION_MAG].sample.sensor_xyz_milli[0] = 20000;
+    sample.raw[ACE6_MOTION_MAG].sample.sensor_xyz_milli[1] = 22000;
+    sample.raw[ACE6_MOTION_MAG].sample.sensor_xyz_milli[2] = 30000;
+    struct ace6_compass_report report;
+    assert(ace6_compass_encode(&sample, &report));
+    assert(report.type == 2 && report.level == 3 && report.status == 0x0100 && !report.session);
+    assert(report.heading == 0 && report.accuracy == -1.0f);
+    assert(fabsf(report.field[0] - 22) < 0.001f && fabsf(report.bias[0] - 20) < 0.001f);
+    assert(fabsf(report.field[1] - 40) < 0.001f && fabsf(report.bias[1] - 10) < 0.001f);
+    assert(fabsf(report.field[2] + 30) < 0.001f && fabsf(report.bias[2] - 8) < 0.001f);
+    assert(fabsf(report.attitude[2] + 0.70710678f) < 1e-6f && fabsf(report.attitude[3] - 0.70710678f) < 1e-6f);
+    assert(fabsf(report.angular_rate[0] - 1.0f) < 1e-6f && fabsf(report.acceleration[2]) < 1e-4f);
+
+    const float face_east[4] = {0, 0, -0.70710678f, 0.70710678f};
+    memcpy(sample.rotation.xyzw, face_east, sizeof(face_east));
+    assert(ace6_compass_encode(&sample, &report) && fabsf(report.heading - 90) < 1e-4f);
+    const float face_west[4] = {0, 0, 0.70710678f, 0.70710678f};
+    memcpy(sample.rotation.xyzw, face_west, sizeof(face_west));
+    assert(ace6_compass_encode(&sample, &report) && fabsf(report.heading - 270) < 1e-4f);
+    const float upright[4] = {0.70710678f, 0, 0, 0.70710678f};
+    memcpy(sample.rotation.xyzw, upright, sizeof(upright));
+    assert(ace6_compass_encode(&sample, &report) && report.heading == -1.0f);
+    memset(sample.rotation.xyzw, 0, sizeof(sample.rotation.xyzw));
+    assert(!ace6_compass_encode(&sample, &report));
+    memcpy(sample.rotation.xyzw, face_east, sizeof(face_east));
+
+    clock_us = 150000;
+    const unsigned before = dispatched;
+    motion_compass_register(NULL);
+    motion_compass_drain(&sample);
+    assert(dispatched == before + 1 && made.stamp == 100000 && vendor_report[0] == 2);
+    assert(motion_hid_copy_event(NULL, &compass_properties, NULL, 1, NULL, 0) == &made);
+    motion_compass_drain(&sample);
+    assert(dispatched == before + 1);
+    atomic_store(&compass_properties.report_interval, 50000);
+    sample.rotation.sampled_at = 130000;
+    motion_compass_drain(&sample);
+    assert(dispatched == before + 1);
+    assert(motion_hid_copy_event(NULL, &compass_properties, NULL, 1, NULL, 0)->stamp == 130000);
+    clock_us = 640000;
+    assert(!motion_hid_copy_event(NULL, &compass_properties, NULL, 1, NULL, 0));
+    clock_us = 650000;
+    sample.rotation.sampled_at = 640000;
+    motion_compass_drain(&sample);
+    assert(dispatched == before + 2);
+    atomic_store(&compass_properties.report_interval, 0);
+    assert(!motion_hid_copy_event(NULL, &compass_properties, NULL, 1, NULL, 0));
+    atomic_store(&compass_properties.report_interval, 1);
+    motion_compass_drain(&(struct ace6_compass_snapshot_v1){0});
+    assert(!motion_hid_copy_event(NULL, &compass_properties, NULL, 1, NULL, 0));
+    motion_compass_remove();
 }
 
 static void check_fusion(void) {
@@ -308,6 +377,8 @@ int main(void) {
     assert(motion_hid_wait(10, &update, &legacy) == 0 && v2_requests == 2 && update.revision == 2);
     assert(update.streams[ACE6_MOTION_GYRO].sample.sequence == 1 && !update.streams[ACE6_MOTION_MAG].sample.sequence);
     check_fusion();
+    check_compass();
+    puts("SSC compass layout, timing, calibration and HID dispatch passed");
     check_orientation();
     puts("Motion HID units, timestamps, report intervals, invalidation, and legacy ioctl fallback passed");
     puts("Motion fusion SSC pairing, type-3 reports, 90-degree integration, gap reset and report control passed");

@@ -163,6 +163,7 @@ struct service {
 	atomic_bool opened;
 	atomic_llong report_interval;     /* microseconds; -1 means the client has not set an interval */
 	uint32_t motion_type;
+	uint32_t motion_usage;
 };
 
 static IOHIDEventRef motion_hid_copy_event(void *target, void *refcon, IOHIDServiceClientRef service,
@@ -354,6 +355,7 @@ make_input_service(IOHIDEventSystemClientRef client, const char *product, int pa
 	atomic_init(&made->opened, false);
 	atomic_init(&made->report_interval, -1);
 	made->motion_type = motion_type;
+	made->motion_usage = (uint32_t)usage;
 	if (kept != NULL) {
 		*kept = made;
 	}

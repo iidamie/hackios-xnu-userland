@@ -39,6 +39,7 @@ motion_hid_fresh(uint64_t timestamp, uint64_t now)
 }
 
 #include "MotionFusionHID.inc"
+#include "MotionCompassHID.inc"
 #include "MotionOrientation.inc"
 
 static IOHIDEventRef
@@ -61,7 +62,9 @@ motion_hid_copy_event(__unused void *target, void *refcon, __unused IOHIDService
 {
 	const struct service *state = refcon;
 	if (type != state->motion_type) return NULL;
-	if (type == ACE6_HID_FUSION) return motion_fusion_copy_event();
+	if (type == ACE6_HID_FUSION) {
+		return state->motion_usage == ACE6_COMPASS_USAGE ? motion_compass_copy_event(state) : motion_fusion_copy_event();
+	}
 	for (unsigned index = 0; index < ACE6_MOTION_STREAMS; index++) {
 		if (type != motion_sensors[index].type) continue;
 		os_unfair_lock_lock(&motion_hid_lock);
@@ -177,6 +180,17 @@ motion_hid_drain(IOHIDEventSystemClientRef client, const struct ace6_motion_batc
 }
 
 static bool motion_fusion_requested;
+static bool motion_compass_requested;
+
+static int
+motion_hid_read_compass(int fd, struct ace6_motion_compass_batch_v1 *batch)
+{
+	int error;
+	do {
+		error = ioctl(fd, ACE6_SENSORS_WAIT_COMPASS_BATCH_V1, batch);
+	} while (error != 0 && errno == EINTR);
+	return error;
+}
 
 static void *
 motion_hid_run(void *context)
@@ -195,11 +209,17 @@ motion_hid_run(void *context)
 	}
 
 	struct ace6_motion_update_v2 update = { 0 };
-	struct ace6_motion_batch batch = { 0 };
+	struct ace6_motion_compass_batch_v1 capture = { 0 };
+	struct ace6_motion_batch *batch = &capture.motion;
 	for (unsigned i = 0; i < ACE6_MOTION_STREAMS; i++) {
-		batch.streams[i].cursor = ACE6_MOTION_CURSOR_LATEST;
+		batch->streams[i].cursor = ACE6_MOTION_CURSOR_LATEST;
 	}
-	int error = motion_hid_read_batch(fd, &batch);
+	bool using_compass = motion_compass_requested;
+	int error = using_compass ? motion_hid_read_compass(fd, &capture) : motion_hid_read_batch(fd, batch);
+	if (using_compass && error != 0 && errno == ENOTTY) {
+		using_compass = false;
+		error = motion_hid_read_batch(fd, batch);
+	}
 	const bool using_batch = error == 0;
 	bool legacy = false;
 	if (!using_batch && (errno != ENOTTY || motion_hid_wait(fd, &update, &legacy) != 0)) {
@@ -214,10 +234,13 @@ motion_hid_run(void *context)
 	bool mag_attempted = false;
 	if (using_batch) {
 		if (motion_fusion_requested) motion_fusion_register(client);
+		if (using_compass) motion_compass_register(client);
 		do {
-			motion_hid_drain(client, &batch, &mag_attempted);
-			motion_fusion_drain(&batch);
-		} while (motion_hid_read_batch(fd, &batch) == 0);
+			motion_hid_drain(client, batch, &mag_attempted);
+			motion_fusion_drain(batch);
+			if (using_compass) motion_compass_drain(&capture.compass);
+		} while ((using_compass ? motion_hid_read_compass(fd, &capture) : motion_hid_read_batch(fd, batch)) == 0);
+		motion_compass_remove();
 		motion_fusion_remove();
 	} else {
 		do {
@@ -255,6 +278,7 @@ motion_hid_start(IOHIDEventSystemClientRef client)
 	/* Resident boots leave little room in XNU's command line. The auxiliary
 	 * volume opts in independently of the validated hardware arguments. */
 	motion_fusion_requested = access("/hakios/etc/ace6-motion-fusion", F_OK) == 0;
+	motion_compass_requested = access("/hakios/etc/ace6-motion-compass", F_OK) == 0;
 	pthread_t thread;
 	const int error = pthread_create(&thread, NULL, motion_hid_run, (void *)client);
 	if (error == 0) pthread_detach(thread);
