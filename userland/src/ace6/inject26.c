@@ -547,6 +547,35 @@ static void script_start(IOHIDServiceClientRef screen, IOHIDServiceClientRef but
 #include "hid_motion.h"
 /* ... and the gyroscope's rates, for the same, as a third */
 #include "hid_gyro.h"
+
+/* The hardware orientation callback used by the NX789J bridge on 23G90.
+ * BackBoard publishes the effective orientation and applies the user's lock. */
+extern void *objc_autoreleasePoolPush(void);
+extern void objc_autoreleasePoolPop(void *context);
+
+static bool
+motion_orientation_notify(int orientation)
+{
+	Class interface_class = objc_getClass("BKHIDSystemInterface");
+	SEL shared = sel_registerName("sharedInstance");
+	SEL system_selector = sel_registerName("system");
+	SEL report = sel_registerName("hidSystem:receivedUpdatedDeviceOrientation:");
+	if (interface_class == Nil || class_getClassMethod(interface_class, shared) == NULL) return false;
+	void *pool = objc_autoreleasePoolPush();
+	id interface = ((id (*)(Class, SEL))objc_msgSend)(interface_class, shared);
+	Class cls = object_getClass(interface);
+	bool delivered = false;
+	if (cls != Nil && class_respondsToSelector(cls, system_selector) && class_respondsToSelector(cls, report)) {
+		id system = ((id (*)(id, SEL))objc_msgSend)(interface, system_selector);
+		if (system != nil) {
+			((void (*)(id, SEL, id, long long))objc_msgSend)(interface, report, system, (long long)orientation);
+			delivered = true;
+		}
+	}
+	objc_autoreleasePoolPop(pool);
+	return delivered;
+}
+
 #include "MotionHID.inc"
 
 /*
