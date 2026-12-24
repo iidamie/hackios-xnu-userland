@@ -157,7 +157,9 @@ number(int value)
 
 /* A service of ours (the callbacks' refcon): what it says of itself, and whether the event server has taken it. */
 struct service {
-	CFMutableDictionaryRef properties;
+	CFDictionaryRef properties;
+	CFMutableDictionaryRef motion_properties;
+	os_unfair_lock motion_properties_lock;
 	atomic_bool opened;
 	atomic_llong report_interval;     /* microseconds; -1 means the client has not set an interval */
 	uint32_t motion_type;
@@ -172,11 +174,23 @@ service_copy_property(__unused void *target, void *refcon, __unused IOHIDService
 {
 	static CFMutableSetRef asked;
 	struct service *state = refcon;
+	if (key == NULL) return NULL;
 	if (state->motion_type != 0 && CFEqual(key, CFSTR("ReportInterval"))) {
 		long long interval = atomic_load_explicit(&state->report_interval, memory_order_relaxed);
 		if (interval >= 0) return CFNumberCreate(NULL, kCFNumberSInt64Type, &interval);
 	}
+	if (state->motion_type != 0 && CFEqual(key, CFSTR("DeviceOpenedByEventSystem"))) {
+		return CFRetain(state->opened ? kCFBooleanTrue : kCFBooleanFalse);
+	}
 	CFTypeRef value = CFDictionaryGetValue(state->properties, key);
+	if (value != NULL) return CFRetain(value);
+	if (state->motion_properties != NULL) {
+		os_unfair_lock_lock(&state->motion_properties_lock);
+		value = CFDictionaryGetValue(state->motion_properties, key);
+		if (value != NULL) CFRetain(value);
+		os_unfair_lock_unlock(&state->motion_properties_lock);
+		if (value != NULL) return value;
+	}
 
 	if (asked == NULL) {
 		asked = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
@@ -188,7 +202,7 @@ service_copy_property(__unused void *target, void *refcon, __unused IOHIDService
 		CFStringGetCString(key, name, sizeof(name), kCFStringEncodingUTF8);
 		say("hakios: input: the event server asks for property \"%s\", which we do not have\n", name);
 	}
-	return value ? CFRetain(value) : NULL;
+	return NULL;
 }
 
 /*
@@ -207,6 +221,7 @@ static Boolean
 service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service, CFStringRef key,
     CFTypeRef value)
 {
+	struct service *state = refcon;
 	static CFMutableSetRef told;
 	char name[96] = "?", text[160] = "?";
 	CFStringRef description;
@@ -226,12 +241,18 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
 		touch_mode = mode;
 	}
 	/* how often a client (locationd) wants a sensor's samples: hid_motion.h */
-	if (key != NULL && value != NULL && CFEqual(key, CFSTR("ReportInterval")) && CFGetTypeID(value) == CFNumberGetTypeID()) {
+	if (state->motion_type != 0 && key != NULL && CFEqual(key, CFSTR("ReportInterval"))) {
 		long long interval = -1;
-
-		if (CFNumberGetValue(value, kCFNumberSInt64Type, &interval) && interval >= 0 && interval < UINT32_MAX) {
-			atomic_store_explicit(&((struct service *)refcon)->report_interval, interval, memory_order_relaxed);
-		}
+		if (value == NULL || CFGetTypeID(value) != CFNumberGetTypeID() ||
+		    !CFNumberGetValue(value, kCFNumberSInt64Type, &interval) || interval < 0 || interval >= UINT32_MAX) return false;
+		atomic_store_explicit(&state->report_interval, interval, memory_order_relaxed);
+	} else if (state->motion_properties != NULL && key != NULL && !CFEqual(key, CFSTR("DeviceOpenedByEventSystem"))) {
+		if (value == NULL) return false;
+		CFTypeRef registered = CFDictionaryGetValue(state->properties, key);
+		if (registered != NULL) return CFEqual(registered, value);
+		os_unfair_lock_lock(&state->motion_properties_lock);
+		CFDictionarySetValue(state->motion_properties, key, value);
+		os_unfair_lock_unlock(&state->motion_properties_lock);
 	}
 	if (told == NULL) {
 		told = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
@@ -280,7 +301,7 @@ static const struct virtual_service_callbacks motion_callbacks = {
  */
 static IOHIDServiceClientRef
 make_input_service(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display,
-    bool require_open, uint32_t motion_type, struct service **kept)
+    bool require_open, uint32_t motion_type, CFStringRef transport, struct service **kept)
 {
 	struct service *made = calloc(1, sizeof(*made));
 	if (made == NULL) return NULL;
@@ -302,7 +323,7 @@ make_input_service(IOHIDEventSystemClientRef client, const char *product, int pa
 	CFDictionarySetValue(properties, CFSTR("DeviceUsage"), usage_number);
 	CFDictionarySetValue(properties, CFSTR("DeviceUsagePairs"), pairs);
 	CFDictionarySetValue(properties, CFSTR("Built-In"), kCFBooleanTrue);
-	CFDictionarySetValue(properties, CFSTR("Transport"), CFSTR("SPI"));
+	CFDictionarySetValue(properties, CFSTR("Transport"), transport);
 	CFDictionarySetValue(properties, CFSTR("Manufacturer"), CFSTR("HakiOS"));
 	CFDictionarySetValue(properties, CFSTR("Product"), name);
 	CFDictionarySetValue(properties, CFSTR("VendorID"), zero);
@@ -317,8 +338,19 @@ make_input_service(IOHIDEventSystemClientRef client, const char *product, int pa
 	CFRelease(zero);
 	CFRelease(pairs);
 	CFRelease(pair);
-	/* the dictionary stays: it is what service_copy_property() answers from */
-	made->properties = properties;
+	made->properties = CFDictionaryCreateCopy(NULL, properties);
+	CFRelease(properties);
+	if (motion_type != 0) {
+		made->motion_properties = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
+		made->motion_properties_lock = (os_unfair_lock)OS_UNFAIR_LOCK_INIT;
+	}
+	if (made->properties == NULL || (motion_type != 0 && made->motion_properties == NULL)) {
+		if (made->properties != NULL) CFRelease(made->properties);
+		if (made->motion_properties != NULL) CFRelease(made->motion_properties);
+		free(made);
+		return NULL;
+	}
 	atomic_init(&made->opened, false);
 	atomic_init(&made->report_interval, -1);
 	made->motion_type = motion_type;
@@ -327,7 +359,7 @@ make_input_service(IOHIDEventSystemClientRef client, const char *product, int pa
 	}
 	for (int attempt = 1; attempt <= 20; attempt++) {
 		made->opened = false;
-		service = IOHIDVirtualServiceClientCreateWithCallbacks(client, properties,
+		service = IOHIDVirtualServiceClientCreateWithCallbacks(client, made->properties,
 		    motion_type ? &motion_callbacks : &service_callbacks, NULL, made);
 		if (service == NULL || !require_open) {
 			break;
@@ -350,7 +382,7 @@ static IOHIDServiceClientRef
 make_service_kept(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display,
     struct service **kept)
 {
-	return make_input_service(client, product, page, usage, display, true, 0, kept);
+	return make_input_service(client, product, page, usage, display, true, 0, CFSTR("SPI"), kept);
 }
 
 static IOHIDServiceClientRef

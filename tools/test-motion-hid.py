@@ -23,14 +23,18 @@ FIXTURE = r'''
 #define OS_UNFAIR_LOCK_INIT 0
 #define os_unfair_lock_lock(lock) ((void)(lock))
 #define os_unfair_lock_unlock(lock) ((void)(lock))
+#define CFSTR(s) (s)
 typedef int os_unfair_lock;
 typedef const void *CFAllocatorRef;
+typedef long CFIndex;
 typedef void *IOHIDServiceClientRef;
 typedef void *IOHIDEventSystemClientRef;
 struct service { atomic_llong report_interval; uint32_t motion_type; };
 struct event { uint64_t stamp; double xyz[3]; unsigned type; bool builtin, accel_field; };
 typedef struct event *IOHIDEventRef;
 static struct event made;
+static uint8_t vendor_report[52];
+static struct service fusion_properties;
 static uint64_t clock_us = 1000000;
 static unsigned dispatched;
 static bool accept = true;
@@ -57,7 +61,7 @@ static int mock_ioctl(int fd, unsigned long request, void *update) {
 static uint64_t mach_absolute_time(void) { return clock_us; }
 static uint64_t micros(uint64_t stamp) { return stamp; }
 static void say(const char *format, ...) { (void)format; }
-static void CFRelease(IOHIDEventRef event) { assert(event == &made); }
+static void CFRelease(void *object) { assert(object == &made || object == &fusion_properties); }
 static IOHIDEventRef IOHIDEventCreateAccelerometerEvent(CFAllocatorRef a, uint64_t stamp,
     double x, double y, double z, uint32_t options) {
     assert(a == NULL && options == 0);
@@ -76,6 +80,24 @@ static IOHIDEventRef IOHIDEventCreateCompassEvent(CFAllocatorRef a, uint64_t sta
     made.type = 21;
     return &made;
 }
+static IOHIDEventRef IOHIDEventCreateVendorDefinedEvent(CFAllocatorRef a, uint64_t stamp, uint32_t page,
+    uint32_t usage, uint32_t version, const uint8_t *report, CFIndex length, uint32_t options) {
+    assert(a == NULL && page == 0xff0c && usage == 5 && !version && !options && length == (CFIndex)sizeof(vendor_report));
+    memcpy(vendor_report, report, sizeof(vendor_report));
+    made = (struct event){ .stamp = stamp, .type = 1 };
+    return &made;
+}
+static IOHIDServiceClientRef make_input_service(IOHIDEventSystemClientRef client, const char *product, int page,
+    int usage, bool display, bool require_open, uint32_t type, const char *transport, struct service **state) {
+    (void)client;
+    assert(product && page == 0xff0c && usage == 5 && !display && !require_open && type == 1);
+    assert(strcmp(transport, "SSC") == 0);
+    fusion_properties.motion_type = type;
+    atomic_init(&fusion_properties.report_interval, 1);
+    *state = &fusion_properties;
+    return *state;
+}
+static void IOHIDVirtualServiceClientRemove(IOHIDServiceClientRef service) { assert(service == &fusion_properties); }
 static void IOHIDEventSetIntegerValue(IOHIDEventRef event, unsigned field, long value) {
     if (field == FIELD_IS_BUILT_IN) event->builtin = value == 1;
     else { assert(field == 0xd0003 && value == 0); event->accel_field = true; }
@@ -88,6 +110,71 @@ static bool IOHIDVirtualServiceClientDispatchEvent(IOHIDServiceClientRef service
 '''
 
 CHECKS = r'''
+static struct ace6_motion_frame frame(uint64_t ticks, uint64_t stamp, int x, int y, int z) {
+    return (struct ace6_motion_frame){ .sampled_at = stamp, .snapshot = {
+        .ssc_ticks = ticks, .flags = ACE6_MOTION_HAS_SSC_TICKS,
+        .sample = { .received_at = stamp + 5000, .sensor_xyz_milli = { x, y, z } },
+    } };
+}
+
+static void check_fusion(void) {
+    clock_us = 150000;
+    motion_fusion_register(NULL);
+    struct ace6_motion_batch ab = {0}, gb = {0};
+    struct ace6_motion_batch_stream *accel = &ab.streams[ACE6_MOTION_ACCEL];
+    struct ace6_motion_batch_stream *gyro = &gb.streams[ACE6_MOTION_GYRO];
+    const uint64_t period = ACE6_FUSION_SSC_HZ / 100;
+    accel->frames[0] = frame(period, 100000, 0, 0, 9807);
+    accel->count = 1;
+    motion_fusion_drain(&ab);
+    gyro->frames[0] = frame(2 * period, 110000, 0, 0, 0);
+    gyro->frames[1] = frame(3 * period, 120000, 0, 0, 0);
+    gyro->count = 2;
+    const unsigned before = dispatched;
+    motion_fusion_drain(&gb);
+    assert(dispatched == before && motion_fusion.gyro.count == 2);
+    accel->frames[0] = frame(4 * period, 130000, 0, 0, 9807);
+    motion_fusion_drain(&ab);
+    assert(dispatched == before + 1 && made.stamp == 120000 && made.type == 1);
+    assert(motion_hid_copy_event(NULL, &fusion_properties, NULL, 1, NULL, 0) == &made);
+    struct ace6_fusion_report report;
+    memcpy(&report, vendor_report, sizeof(report));
+    assert(report.type == 3 && report.status == 0x0100 && report.sequence == 1);
+    assert(fabsf(report.quaternion[3] - 1.0f) < 0.001f && fabsf(report.user_acceleration[2]) < 0.001f);
+
+    atomic_store(&fusion_properties.report_interval, 100000);
+    gyro->frames[0] = frame(4 * period, 130000, 0, 0, 10);
+    gyro->count = 1;
+    motion_fusion_drain(&gb);
+    assert(dispatched == before + 1);
+    assert(motion_hid_copy_event(NULL, &fusion_properties, NULL, 1, NULL, 0)->stamp == 130000);
+    atomic_store(&fusion_properties.report_interval, 0);
+    motion_fusion_drain(&gb);
+    assert(!motion_hid_copy_event(NULL, &fusion_properties, NULL, 1, NULL, 0) && motion_fusion.gyro_ticks == 0);
+    motion_fusion_remove();
+
+    struct ace6_motion_fusion state = {0};
+    float measured[3] = {0, 0, -1};
+    struct ace6_fusion_sample rotation = { .ticks = period, .stamp = 1, .axes = { 0, 0, 1571 } };
+    assert(!ace6_fusion_step(&state, measured, &rotation, &report));
+    for (unsigned i = 0; i < 100; i++) {
+        rotation.ticks += period;
+        rotation.stamp++;
+        assert(ace6_fusion_step(&state, measured, &rotation, &report));
+    }
+    assert(fabsf(report.quaternion[2] - sqrtf(0.5f)) < 0.001f);
+    assert(fabsf(report.quaternion[3] - sqrtf(0.5f)) < 0.001f && report.sequence == 100);
+    assert(!ace6_fusion_step(&state, measured, &rotation, &report));
+    rotation.ticks += ACE6_FUSION_MAX_GAP + period;
+    rotation.stamp++;
+    assert(!ace6_fusion_step(&state, measured, &rotation, &report));
+    rotation.ticks += period;
+    rotation.stamp++;
+    assert(ace6_fusion_step(&state, measured, &rotation, &report) && report.sequence == 101);
+    ace6_fusion_reset(&state);
+    assert(!state.gyro_ticks && state.sequence == 101 && state.last_stamp == rotation.stamp);
+}
+
 int main(void) {
     struct service accel = { .report_interval = 100000, .motion_type = ACE6_HID_ACCEL };
     struct motion_hid_stream *stream = &motion_hid_streams[ACE6_MOTION_ACCEL];
@@ -168,7 +255,9 @@ int main(void) {
     assert(motion_hid_wait(10, &update, &legacy) == 0 && legacy && update.revision == 1);
     assert(motion_hid_wait(10, &update, &legacy) == 0 && v2_requests == 2 && update.revision == 2);
     assert(update.streams[ACE6_MOTION_GYRO].sample.sequence == 1 && !update.streams[ACE6_MOTION_MAG].sample.sequence);
+    check_fusion();
     puts("Motion HID units, timestamps, report intervals, invalidation, and legacy ioctl fallback passed");
+    puts("Motion fusion SSC pairing, type-3 reports, 90-degree integration, gap reset and report control passed");
 }
 '''
 
@@ -181,15 +270,15 @@ with tempfile.TemporaryDirectory() as directory:
     last = motion.index('static void\nmotion_hid_register')
     path = directory / 'motion.c'
     publish = motion.index('static void' + chr(10) + 'motion_hid_publish')
-    run = motion.index('static void *' + chr(10) + 'motion_hid_run')
     register_stub = '''static void motion_hid_register(IOHIDEventSystemClientRef client, unsigned index) {
     (void)client;
     (void)index;
     assert(false);
 }
 '''
+    run = motion.index('static bool motion_fusion_requested;', publish)
     path.write_text(FIXTURE + motion[first:last] + register_stub + motion[publish:run] + CHECKS)
     exe = directory / 'motion'
     subprocess.run(['clang', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
-                    '-I', str(directory), '-I', str(ABI), str(path), '-lm', '-o', str(exe)], check=True)
+                    '-I', str(directory), '-I', str(ABI), '-I', str(SOURCE.parent), str(path), '-lm', '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
