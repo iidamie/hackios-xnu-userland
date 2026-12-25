@@ -38,6 +38,8 @@ motion_hid_fresh(uint64_t timestamp, uint64_t now)
 	return timestamp != 0 && timestamp <= now && micros(now - timestamp) <= 2000000;
 }
 
+#include "MotionFusionHID.inc"
+
 static IOHIDEventRef
 motion_hid_event(unsigned index, const struct ace6_motion_snapshot_v2 *sample)
 {
@@ -58,6 +60,7 @@ motion_hid_copy_event(__unused void *target, void *refcon, __unused IOHIDService
 {
 	const struct service *state = refcon;
 	if (type != state->motion_type) return NULL;
+	if (type == ACE6_HID_FUSION) return motion_fusion_copy_event();
 	for (unsigned index = 0; index < ACE6_MOTION_STREAMS; index++) {
 		if (type != motion_sensors[index].type) continue;
 		os_unfair_lock_lock(&motion_hid_lock);
@@ -138,7 +141,7 @@ motion_hid_register(IOHIDEventSystemClientRef client, unsigned index)
 {
 	struct motion_hid_stream *stream = &motion_hid_streams[index];
 	stream->service = make_input_service(client, motion_sensors[index].name, 0xff00, motion_sensors[index].usage,
-	    false, index != ACE6_MOTION_MAG, motion_sensors[index].type, &stream->properties);
+	    false, index != ACE6_MOTION_MAG, motion_sensors[index].type, CFSTR("SPI"), &stream->properties);
 	if (stream->service == NULL) say("ace6-motion-hid: could not register %s\n", motion_sensors[index].name);
 }
 
@@ -169,6 +172,8 @@ motion_hid_drain(IOHIDEventSystemClientRef client, const struct ace6_motion_batc
 		}
 	}
 }
+
+static bool motion_fusion_requested;
 
 static void *
 motion_hid_run(void *context)
@@ -205,9 +210,12 @@ motion_hid_run(void *context)
 	}
 	bool mag_attempted = false;
 	if (using_batch) {
+		if (motion_fusion_requested) motion_fusion_register(client);
 		do {
 			motion_hid_drain(client, &batch, &mag_attempted);
+			motion_fusion_drain(&batch);
 		} while (motion_hid_read_batch(fd, &batch) == 0);
+		motion_fusion_remove();
 	} else {
 		do {
 			for (unsigned i = 0; i < ACE6_MOTION_STREAMS; i++) {
@@ -235,14 +243,17 @@ motion_hid_start(IOHIDEventSystemClientRef client)
 	size_t size = sizeof(bootargs) - 1;
 	if (sysctlbyname("kern.bootargs", bootargs, &size, NULL, 0) != 0) return false;
 	char *next = NULL;
+	bool enabled = false;
 	for (const char *arg = strtok_r(bootargs, " \t", &next); arg != NULL; arg = strtok_r(NULL, " \t", &next)) {
-		if (strcmp(arg, "ace6_motion=1") == 0) {
-			pthread_t thread;
-			const int error = pthread_create(&thread, NULL, motion_hid_run, (void *)client);
-			if (error == 0) pthread_detach(thread);
-			else say("ace6-motion-hid: cannot start reader: %s\n", strerror(error));
-			return true;
-		}
+		if (strcmp(arg, "ace6_motion=1") == 0) enabled = true;
 	}
-	return false;
+	if (!enabled) return false;
+	/* Resident boots leave little room in XNU's command line. The auxiliary
+	 * volume opts in independently of the validated hardware arguments. */
+	motion_fusion_requested = access("/hakios/etc/ace6-motion-fusion", F_OK) == 0;
+	pthread_t thread;
+	const int error = pthread_create(&thread, NULL, motion_hid_run, (void *)client);
+	if (error == 0) pthread_detach(thread);
+	else say("ace6-motion-hid: cannot start reader: %s\n", strerror(error));
+	return true;
 }
