@@ -588,7 +588,7 @@ rwa_module_argbufs(struct rwa_device *device, const void *bitcode, size_t size,
  *
  * The numbers are Apple's own and were read out of the SDK this driver is built against
  * -- iPhoneOS16.5.sdk's Metal.framework/Headers/MTLVertexDescriptor.h -- rather than
- * remembered, and userland/src/annibalemetal.m carries a _Static_assert per row against
+ * remembered, and userland/src/metal/ace6_metal.m carries a _Static_assert per row against
  * those enumerators, so a disagreement between this table and Apple's header is a build
  * failure of the driver and not a wrong fetch on the phone. That SDK's enumeration ends
  * at Half (53): FloatRG11B10 and FloatRGB9E5 are iOS 17's, and nothing on this device

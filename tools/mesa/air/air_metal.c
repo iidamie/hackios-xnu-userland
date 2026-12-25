@@ -7,7 +7,7 @@
  * libannibaleair: air_run's compute path, as a library a Metal driver calls.
  *
  * The contract is air_metal.h and nothing else -- no NIR, no Gallium, no ir3 in the
- * caller's view -- because the Metal side (userland/src/annibalemetal.m) must not grow a
+ * caller's view -- because the Metal side (userland/src/metal/ace6_metal.m) must not grow a
  * dependency on Mesa's headers and this side must stay free to change how it compiles.
  *
  * Almost everything here is lifted from air_run.c (tools/mesa/air/air_run.c), which has
@@ -357,7 +357,7 @@ rwa_device_open(char *why, size_t why_size)
       if (fd < 0) {
          /* The ordinary case on this port, and not an error anybody should be
           * surprised by: without gpu=1 the kernel starts no AnnibaleGPU service, so
-          * there is no msm device for the shim to open (tools/mesa/annibale-drm).
+          * there is no msm device for the shim to open (tools/mesa/ace6-drm).
           */
          say(why, why_size, "there is no GPU here: no msm device to open, which is what "
                             "a kernel booted without gpu=1 looks like");

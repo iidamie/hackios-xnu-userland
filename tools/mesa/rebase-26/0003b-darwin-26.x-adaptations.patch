@@ -58,7 +58,7 @@ diff -ruN -x *.rej -x *.orig -x Oops* -x __pycache__ -x air -x annibale-drm -x c
  ]
  
 -if dep_libdrm.found()
-+# Darwin on annibale: the freedreno stand-in for libdrm (src/annibale-drm) has no syncobj, and
++# Darwin on annibale: the freedreno stand-in for libdrm (src/ace6-drm) has no syncobj, and
 +# nothing in the gallium path asks for the DRM sync provider -- only turnip's virtio KMD does.
 +if dep_libdrm.found() and host_machine.system() != 'darwin'
    files_mesa_util += files('u_sync_provider.c', 'u_sync_provider.h')

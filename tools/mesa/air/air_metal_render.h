@@ -199,7 +199,7 @@ struct rwa_render_shape {
 
 	/*
 	 * MTLRenderPipelineDescriptor.vertexDescriptor, appended for the reason the
-	 * indexed fields of rwa_draw were appended: userland/src/annibalemetal.m holds a
+	 * indexed fields of rwa_draw were appended: userland/src/metal/ace6_metal.m holds a
 	 * copy of this struct typed out by hand, and appending leaves every field that
 	 * driver already fills at the offset it already reads. Both still have to be
 	 * rebuilt together.
@@ -218,7 +218,7 @@ struct rwa_render_shape {
 	 * attachment, and APPENDED -- 8 * 32 + 4 = 260 bytes at the END of this struct,
 	 * with every field above it left at the offset it already had.
 	 *
-	 * That is not tidiness. userland/src/annibalemetal.m holds a copy of this struct
+	 * That is not tidiness. userland/src/metal/ace6_metal.m holds a copy of this struct
 	 * typed out by hand, and this port has paid twice for a field inserted in the
 	 * MIDDLE of a shared struct: once with a primitive type arriving as 1871292816
 	 * (rwa_draw, see there), and once when struct air_resource grew by eight bytes
@@ -624,7 +624,7 @@ struct rwa_draw {
 	unsigned vertex_start, vertex_count;
 
 	/* The indexed forms. Appended rather than placed beside `primitive` on purpose:
-	 * userland/src/annibalemetal.m holds a copy of this struct typed out by hand, and
+	 * userland/src/metal/ace6_metal.m holds a copy of this struct typed out by hand, and
 	 * appending leaves every field that driver already fills at the offset it already
 	 * reads. Both still have to be rebuilt together -- a driver compiled against one
 	 * shape of this struct calling a library built with the other read a primitive

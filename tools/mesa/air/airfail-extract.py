@@ -3,7 +3,7 @@
 
 usage: airfail-extract.py OUT_DIR [LOG|RUN_DIR]...
 
-libannibalemetal prints a render pipeline it could not build, and annibalemetal.m's air_fail_dump
+libannibalemetal prints a render pipeline it could not build, and ace6_metal.m's air_fail_dump
 prints the module that was refused with it, as base64 between `AIRFAIL begin` and `AIRFAIL end`
 lines. Those lines are the only road a module has out of a running daemon: the loader keeps the
 console and the harness snapshots it every 20 s, so what the phone held is here.
