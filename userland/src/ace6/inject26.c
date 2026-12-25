@@ -163,18 +163,27 @@ struct service {
 	atomic_bool opened;
 	atomic_llong report_interval;     /* microseconds; -1 means the client has not set an interval */
 	uint32_t motion_type;
+	_Atomic uint64_t als_registry_id;
+	bool als_retired; /* protected by environment_fd_lock */
 };
 
 static IOHIDEventRef motion_hid_copy_event(void *target, void *refcon, IOHIDServiceClientRef service,
     uint32_t type, IOHIDEventRef matching, uint32_t options);
 
+enum { ACE6_HID_AMBIENT_LIGHT = 12, ACE6_HID_PROXIMITY = 14 };
+static IOHIDEventRef environment_hid_copy_event(void *target, void *refcon, IOHIDServiceClientRef service,
+    uint32_t type, IOHIDEventRef matching, uint32_t options);
+static bool environment_hid_set_mode(CFTypeRef value);
+static bool environment_hid_bind(struct service *state, IOHIDServiceClientRef service);
+
 /* The properties of a service of ours; the event server asks for them one at a time. */
 static CFTypeRef
-service_copy_property(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service, CFStringRef key)
+service_copy_property(__unused void *target, void *refcon, IOHIDServiceClientRef service, CFStringRef key)
 {
 	static CFMutableSetRef asked;
 	struct service *state = refcon;
 	if (key == NULL) return NULL;
+	if (state->motion_type == ACE6_HID_AMBIENT_LIGHT && !environment_hid_bind(state, service)) return NULL;
 	if (state->motion_type != 0 && CFEqual(key, CFSTR("ReportInterval"))) {
 		long long interval = atomic_load_explicit(&state->report_interval, memory_order_relaxed);
 		if (interval >= 0) return CFNumberCreate(NULL, kCFNumberSInt64Type, &interval);
@@ -225,6 +234,9 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
 	static CFMutableSetRef told;
 	char name[96] = "?", text[160] = "?";
 	CFStringRef description;
+
+	if (state->motion_type == ACE6_HID_PROXIMITY && key != NULL && CFEqual(key, CFSTR("DetectionMode")) &&
+	    !environment_hid_set_mode(value)) return false;
 
 	/* the last thing the event server does when it opens a service; see make_service() */
 	if (key != NULL && value != NULL && CFEqual(key, CFSTR("DeviceOpenedByEventSystem")) &&
@@ -286,6 +298,11 @@ static const struct virtual_service_callbacks motion_callbacks = {
 	.copyProperty = service_copy_property, .copyEvent = motion_hid_copy_event,
 };
 
+static const struct virtual_service_callbacks environment_callbacks = {
+	.version = 2, .notification = service_notification, .setProperty = service_set_property,
+	.copyProperty = service_copy_property, .copyEvent = environment_hid_copy_event,
+};
+
 /*
  * A HID service of ours inside the event server: built in, with one usage.
  *
@@ -331,6 +348,11 @@ make_input_service(IOHIDEventSystemClientRef client, const char *product, int pa
 	if (display) {
 		CFDictionarySetValue(properties, CFSTR("DisplayIntegrated"), kCFBooleanTrue);
 	}
+	if (motion_type == ACE6_HID_PROXIMITY) {
+		CFNumberRef top = number(1); /* Placement for the sensor above the PLQ110 display. */
+		CFDictionarySetValue(properties, CFSTR("Placement"), top);
+		CFRelease(top);
+	}
 	/* (the dictionary holds what it was given: these references are let go) */
 	CFRelease(name);
 	CFRelease(page_number);
@@ -353,14 +375,25 @@ make_input_service(IOHIDEventSystemClientRef client, const char *product, int pa
 	}
 	atomic_init(&made->opened, false);
 	atomic_init(&made->report_interval, -1);
+	atomic_init(&made->als_registry_id, 0);
 	made->motion_type = motion_type;
 	if (kept != NULL) {
 		*kept = made;
 	}
+	const struct virtual_service_callbacks *callbacks = motion_type ? &motion_callbacks : &service_callbacks;
+	if (motion_type == ACE6_HID_AMBIENT_LIGHT || motion_type == ACE6_HID_PROXIMITY) {
+		callbacks = &environment_callbacks;
+	}
 	for (int attempt = 1; attempt <= 20; attempt++) {
 		made->opened = false;
-		service = IOHIDVirtualServiceClientCreateWithCallbacks(client, made->properties,
-		    motion_type ? &motion_callbacks : &service_callbacks, NULL, made);
+		service = IOHIDVirtualServiceClientCreateWithCallbacks(client, made->properties, callbacks, NULL, made);
+		if (service == NULL && attempt == 1) {
+			if (kept != NULL) *kept = NULL;
+			if (made->motion_properties != NULL) CFRelease(made->motion_properties);
+			CFRelease(made->properties);
+			free(made);
+			return NULL;
+		}
 		if (service == NULL || !require_open) {
 			break;
 		}
@@ -577,6 +610,7 @@ motion_orientation_notify(int orientation)
 }
 
 #include "MotionHID.inc"
+#include "EnvironmentHID.inc"
 
 /*
  * /dev/hakios-touch, opened for reading. One program may read it (board/input.c): while another does -- a

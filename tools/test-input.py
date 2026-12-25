@@ -67,6 +67,7 @@ static void orientation_start(void *) { orientation_called = true; }
 static void motion_start(void *) { motion_called = true; }
 static void gyro_start(void *) { gyro_called = true; }
 static bool motion_hid_start(void *) { return use_motion_hid; }
+static void environment_hid_start(void *) {}
 static void dispatch_semaphore_signal(unsigned) { ++signals; }
 static void script_start(void *, void *) { ++scripts; }
 static void release_all(void *, void *) { ++releases; }
