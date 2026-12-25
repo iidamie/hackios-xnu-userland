@@ -11,23 +11,70 @@ SOURCE = ROOT / 'userland/src/ace6/EnvironmentHID.inc'
 MOCKS = r'''
 #include <assert.h>
 #include <stdint.h>
+#include <stdatomic.h>
+#include <errno.h>
 #include <string.h>
 #include "ace6_sensors.h"
 #define FIELD_IS_BUILT_IN 4
 typedef void *CFAllocatorRef;
+typedef const void *CFTypeRef;
 typedef void *IOHIDEventSystemClientRef;
 typedef void *IOHIDServiceClientRef;
+typedef void *CFMutableDictionaryRef;
+typedef unsigned io_service_t;
 #define CFSTR(value) value
 #define ACE6_HID_AMBIENT_LIGHT 12
 static unsigned registrations, deliveries;
-static bool can_register, can_dispatch;
+static bool has_provider, can_register, can_dispatch;
 static int service_id;
+static int64_t hid_id;
+static int bind_error;
+static unsigned bindings;
+struct service { _Atomic uint64_t als_registry_id; bool als_retired; };
+static struct service service_state;
+
+typedef int os_unfair_lock;
+#define OS_UNFAIR_LOCK_INIT 0
+#define kCFNumberSInt64Type 0
+static void os_unfair_lock_lock(os_unfair_lock *lock) { assert(!(*lock)++); }
+static void os_unfair_lock_unlock(os_unfair_lock *lock) { assert((*lock)-- == 1); }
+static unsigned CFGetTypeID(CFTypeRef value) { return value == &hid_id; }
+static unsigned CFNumberGetTypeID(void) { return 1; }
+static bool CFNumberGetValue(CFTypeRef value, int type, int64_t *out) {
+    assert(type == kCFNumberSInt64Type && value == &hid_id);
+    *out = hid_id;
+    return true;
+}
+static CFTypeRef IOHIDServiceClientGetRegistryID(IOHIDServiceClientRef service) {
+    assert(service == &service_id);
+    return &hid_id;
+}
+static int bind_ioctl(int fd, unsigned long request, const int64_t *id) {
+    assert(fd == 42 && request == ACE6_SENSORS_BIND_ALS_HID && *id == hid_id);
+    bindings++;
+    errno = bind_error;
+    return errno ? -1 : 0;
+}
+#define ioctl bind_ioctl
+
+#define kIOMainPortDefault 0
+static CFMutableDictionaryRef IOServiceMatching(const char *name) {
+    assert(!strcmp(name, "Ace6AmbientLight"));
+    return &service_state;
+}
+static io_service_t IOServiceGetMatchingService(int port, CFMutableDictionaryRef match) {
+    assert(port == 0 && match == &service_state);
+    return has_provider;
+}
+static void IOObjectRelease(io_service_t service) { assert(service == 1); }
 
 static IOHIDServiceClientRef make_input_service(IOHIDEventSystemClientRef client, const char *name,
-    int page, int usage, bool integrated, bool require_open, uint32_t event_type, const char *transport, void *kept) {
+    int page, int usage, bool integrated, bool require_open, uint32_t event_type, const char *transport,
+    struct service **kept) {
     assert(client == &service_id && name && page == 0xff00 && usage == 4 && integrated);
-    assert(!require_open && event_type == 12 && !strcmp(transport, "I2C") && !kept);
+    assert(!require_open && event_type == 12 && !strcmp(transport, "I2C") && kept);
     registrations++;
+    *kept = can_register ? &service_state : NULL;
     return can_register ? &service_id : NULL;
 }
 
@@ -38,7 +85,7 @@ static bool environment_hid_dispatch(IOHIDServiceClientRef service, unsigned cha
     return can_dispatch;
 }
 
-static void say(const char *message) { assert(message); }
+static void say(const char *message, ...) { assert(message); }
 
 struct event {
     uint64_t stamp;
@@ -92,19 +139,37 @@ int main(void) {
     assert(environment_hid_event(ACE6_ENV_PROXIMITY, &reading) == NULL);
 
     IOHIDServiceClientRef service = NULL;
+    struct service *state = NULL;
     uint64_t delivered = 0;
-    environment_hid_update_light(&service_id, &service, &delivered, &reading);
+    environment_hid_update_light(&service_id, &service, &state, &delivered, &reading);
     assert(!service && !registrations && !deliveries);
     reading.status = 3;
-    environment_hid_update_light(&service_id, &service, &delivered, &reading);
+    environment_hid_update_light(&service_id, &service, &state, &delivered, &reading);
+    assert(!service && !registrations && !deliveries);
+    has_provider = true;
+    environment_hid_update_light(&service_id, &service, &state, &delivered, &reading);
     assert(!service && registrations == 1 && !deliveries);
     can_register = true;
-    environment_hid_update_light(&service_id, &service, &delivered, &reading);
+    environment_hid_update_light(&service_id, &service, &state, &delivered, &reading);
+    assert(service && state && registrations == 2 && !deliveries && !delivered);
+    assert(!environment_hid_bind(state, service) && !bindings);
+    hid_id = 0x1016fdc000003;
+    assert(!environment_hid_bind(state, service) && !bindings);
+    environment_fd = 42;
+    bind_error = EBUSY;
+    assert(!environment_hid_bind(state, service) && bindings == 1);
+    bind_error = 0;
+    assert(environment_hid_bind(state, service) && bindings == 2);
+    assert(environment_hid_bind(state, service) && bindings == 2);
+    environment_hid_update_light(&service_id, &service, &state, &delivered, &reading);
     assert(service && registrations == 2 && deliveries == 1 && !delivered);
     can_dispatch = true;
-    environment_hid_update_light(&service_id, &service, &delivered, &reading);
-    environment_hid_update_light(&service_id, &service, &delivered, &reading);
+    environment_hid_update_light(&service_id, &service, &state, &delivered, &reading);
+    environment_hid_update_light(&service_id, &service, &state, &delivered, &reading);
     assert(registrations == 2 && deliveries == 2 && delivered == reading.received_at);
+    atomic_store(&state->als_registry_id, 0);
+    state->als_retired = true;
+    assert(!environment_hid_bind(state, service) && bindings == 2);
 }
 '''
 
@@ -113,7 +178,7 @@ with tempfile.TemporaryDirectory() as directory:
     (work / 'sys').mkdir()
     (work / 'sys/ioccom.h').write_text('#include <sys/ioctl.h>\n')
     source = SOURCE.read_text()
-    fields = source[source.index('#define ACE6_HID_FIELD_ILLUMINANCE'):source.index('static os_unfair_lock')]
+    fields = source[source.index('#define ACE6_HID_FIELD_ILLUMINANCE'):source.index('static int\nenvironment_hid_ioctl')]
     functions = source[source.index('static IOHIDEventRef\nenvironment_hid_event'):
                        source.index('static IOHIDEventRef\nenvironment_hid_copy_event')]
     registration = source[source.index('static void\nenvironment_hid_update_light'):
