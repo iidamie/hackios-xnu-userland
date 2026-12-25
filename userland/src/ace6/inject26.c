@@ -384,6 +384,13 @@ make_input_service(IOHIDEventSystemClientRef client, const char *product, int pa
 	for (int attempt = 1; attempt <= 20; attempt++) {
 		made->opened = false;
 		service = IOHIDVirtualServiceClientCreateWithCallbacks(client, made->properties, callbacks, NULL, made);
+		if (service == NULL && attempt == 1) {
+			if (kept != NULL) *kept = NULL;
+			if (made->motion_properties != NULL) CFRelease(made->motion_properties);
+			CFRelease(made->properties);
+			free(made);
+			return NULL;
+		}
 		if (service == NULL || !require_open) {
 			break;
 		}

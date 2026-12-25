@@ -15,6 +15,31 @@ MOCKS = r'''
 #include "ace6_sensors.h"
 #define FIELD_IS_BUILT_IN 4
 typedef void *CFAllocatorRef;
+typedef void *IOHIDEventSystemClientRef;
+typedef void *IOHIDServiceClientRef;
+#define CFSTR(value) value
+#define ACE6_HID_AMBIENT_LIGHT 12
+static unsigned registrations, deliveries;
+static bool can_register, can_dispatch;
+static int service_id;
+
+static IOHIDServiceClientRef make_input_service(IOHIDEventSystemClientRef client, const char *name,
+    int page, int usage, bool integrated, bool require_open, uint32_t event_type, const char *transport, void *kept) {
+    assert(client == &service_id && name && page == 0xff00 && usage == 4 && integrated);
+    assert(!require_open && event_type == 12 && !strcmp(transport, "I2C") && !kept);
+    registrations++;
+    return can_register ? &service_id : NULL;
+}
+
+static bool environment_hid_dispatch(IOHIDServiceClientRef service, unsigned channel,
+    const struct ace6_environment_reading *reading) {
+    assert(service == &service_id && channel == ACE6_ENV_ALS && reading->received_at && reading->status);
+    deliveries++;
+    return can_dispatch;
+}
+
+static void say(const char *message) { assert(message); }
+
 struct event {
     uint64_t stamp;
     uint32_t value, float_field;
@@ -65,6 +90,21 @@ int main(void) {
     assert(event.value == 0x440 && event.builtin);
     reading.status = 0;
     assert(environment_hid_event(ACE6_ENV_PROXIMITY, &reading) == NULL);
+
+    IOHIDServiceClientRef service = NULL;
+    uint64_t delivered = 0;
+    environment_hid_update_light(&service_id, &service, &delivered, &reading);
+    assert(!service && !registrations && !deliveries);
+    reading.status = 3;
+    environment_hid_update_light(&service_id, &service, &delivered, &reading);
+    assert(!service && registrations == 1 && !deliveries);
+    can_register = true;
+    environment_hid_update_light(&service_id, &service, &delivered, &reading);
+    assert(service && registrations == 2 && deliveries == 1 && !delivered);
+    can_dispatch = true;
+    environment_hid_update_light(&service_id, &service, &delivered, &reading);
+    environment_hid_update_light(&service_id, &service, &delivered, &reading);
+    assert(registrations == 2 && deliveries == 2 && delivered == reading.received_at);
 }
 '''
 
@@ -76,10 +116,12 @@ with tempfile.TemporaryDirectory() as directory:
     fields = source[source.index('#define ACE6_HID_FIELD_ILLUMINANCE'):source.index('static os_unfair_lock')]
     functions = source[source.index('static IOHIDEventRef\nenvironment_hid_event'):
                        source.index('static IOHIDEventRef\nenvironment_hid_copy_event')]
+    registration = source[source.index('static void\nenvironment_hid_update_light'):
+                          source.index('static void *\nenvironment_hid_run')]
     fixture = work / 'environment.c'
-    fixture.write_text('#include <stdbool.h>\n' + MOCKS + fields + functions + CHECKS)
+    fixture.write_text('#include <stdbool.h>\n' + MOCKS + fields + functions + registration + CHECKS)
     executable = work / 'environment'
     subprocess.run(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
                     '-I', str(work), '-I', str(ABI), str(fixture), '-o', str(executable)], check=True)
     subprocess.run([str(executable)], check=True)
-    print('Environmental HID timestamps, valid zero, fractional illuminance, near/far and invalidation passed')
+    print('Environmental HID payloads, first-sample registration, retry and duplicate suppression passed')

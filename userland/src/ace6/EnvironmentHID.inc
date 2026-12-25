@@ -70,6 +70,23 @@ environment_hid_dispatch(IOHIDServiceClientRef service, unsigned channel, const 
 	return delivered;
 }
 
+static void
+environment_hid_update_light(IOHIDEventSystemClientRef client, IOHIDServiceClientRef *service,
+    uint64_t *stamp, const struct ace6_environment_reading *light)
+{
+	if (!light->received_at || !light->status) return;
+	if (*service == NULL) {
+		*service = make_input_service(client, "Ace 6 ambient light", HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_ALS,
+		    true, false, ACE6_HID_AMBIENT_LIGHT, CFSTR("I2C"), NULL);
+		if (*service != NULL) say("ace6-env-hid: ambient light service registered\n");
+	}
+	if (*service && light->received_at != *stamp &&
+	    environment_hid_dispatch(*service, ACE6_ENV_ALS, light)) {
+		if (!*stamp) say("ace6-env-hid: first ambient light event sent\n");
+		*stamp = light->received_at;
+	}
+}
+
 static void *
 environment_hid_run(void *context)
 {
@@ -99,21 +116,10 @@ environment_hid_run(void *context)
 	os_unfair_lock_unlock(&environment_fd_lock);
 
 	IOHIDServiceClientRef als = NULL, proximity = NULL;
-	bool als_attempted = false, proximity_attempted = false, proximity_sent = false;
+	bool proximity_attempted = false, proximity_sent = false;
 	uint64_t als_stamp = 0;
 	for (;;) {
-		const struct ace6_environment_reading *light = &update.channels[ACE6_ENV_ALS];
-		if (!als_attempted && light->received_at && light->status) {
-			als_attempted = true;
-			als = make_input_service(client, "Ace 6 ambient light", HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_ALS,
-			    false, false, ACE6_HID_AMBIENT_LIGHT, CFSTR("I2C"), NULL);
-			if (als == NULL) say("ace6-env-hid: ambient light service registration failed\n");
-		}
-		if (als && light->received_at != als_stamp &&
-		    environment_hid_dispatch(als, ACE6_ENV_ALS, light)) {
-			if (!als_stamp) say("ace6-env-hid: first ambient light event sent\n");
-			als_stamp = light->received_at;
-		}
+		environment_hid_update_light(client, &als, &als_stamp, &update.channels[ACE6_ENV_ALS]);
 		if (!proximity_attempted && (update.available & (1u << ACE6_ENV_PROXIMITY))) {
 			proximity_attempted = true;
 			proximity = make_input_service(client, "Ace 6 proximity", HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_PROXIMITY,
