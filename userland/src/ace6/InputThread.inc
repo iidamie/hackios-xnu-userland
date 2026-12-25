@@ -63,9 +63,10 @@ input_thread(__unused void *arg)
 			motion_start(client);
 			gyro_start(client);
 		}
+		environment_hid_start(client);
 	}
 	say("hakios: input: touch screen service %p, buttons %p\n", (void *)screen, (void *)buttons);
-	dispatch_semaphore_signal(input_services_made); /* see wait_for_als_arrival() */
+	dispatch_semaphore_signal(input_services_made);
 	if (screen == NULL) {
 		return NULL;
 	}
