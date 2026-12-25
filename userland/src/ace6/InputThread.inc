@@ -58,9 +58,11 @@ input_thread(__unused void *arg)
 	if (screen != NULL) {
 		buttons = make_service(client, "HakiOS buttons", HID_PAGE_CONSUMER, HID_USAGE_CONSUMER_CONTROL, false);
 		input_phase("buttons-end");
-		orientation_start(client);      /* (the phone's orientation, when the kernel follows it: hid_orientation.h) */
-		motion_start(client);           /* (the accelerometer's samples, when the kernel gives them: hid_motion.h) */
-		gyro_start(client);             /* (the gyroscope's rates, when the kernel gives them: hid_gyro.h) */
+		if (!motion_hid_start(client)) {
+			orientation_start(client);
+			motion_start(client);
+			gyro_start(client);
+		}
 	}
 	say("hakios: input: touch screen service %p, buttons %p\n", (void *)screen, (void *)buttons);
 	dispatch_semaphore_signal(input_services_made); /* see wait_for_als_arrival() */

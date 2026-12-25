@@ -25,6 +25,7 @@
 #include <pthread.h>
 #include <dlfcn.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -157,16 +158,25 @@ number(int value)
 /* A service of ours (the callbacks' refcon): what it says of itself, and whether the event server has taken it. */
 struct service {
 	CFMutableDictionaryRef properties;
-	volatile bool opened;
-	volatile long long report_interval;     /* the "ReportInterval" a client last set (microseconds; -1: none yet) */
+	atomic_bool opened;
+	atomic_llong report_interval;     /* microseconds; -1 means the client has not set an interval */
+	uint32_t motion_type;
 };
+
+static IOHIDEventRef motion_hid_copy_event(void *target, void *refcon, IOHIDServiceClientRef service,
+    uint32_t type, IOHIDEventRef matching, uint32_t options);
 
 /* The properties of a service of ours; the event server asks for them one at a time. */
 static CFTypeRef
 service_copy_property(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service, CFStringRef key)
 {
 	static CFMutableSetRef asked;
-	CFTypeRef value = CFDictionaryGetValue(((struct service *)refcon)->properties, key);
+	struct service *state = refcon;
+	if (state->motion_type != 0 && CFEqual(key, CFSTR("ReportInterval"))) {
+		long long interval = atomic_load_explicit(&state->report_interval, memory_order_relaxed);
+		if (interval >= 0) return CFNumberCreate(NULL, kCFNumberSInt64Type, &interval);
+	}
+	CFTypeRef value = CFDictionaryGetValue(state->properties, key);
 
 	if (asked == NULL) {
 		asked = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
@@ -219,8 +229,9 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
 	if (key != NULL && value != NULL && CFEqual(key, CFSTR("ReportInterval")) && CFGetTypeID(value) == CFNumberGetTypeID()) {
 		long long interval = -1;
 
-		CFNumberGetValue(value, kCFNumberSInt64Type, &interval);
-		((struct service *)refcon)->report_interval = interval;
+		if (CFNumberGetValue(value, kCFNumberSInt64Type, &interval) && interval >= 0 && interval < UINT32_MAX) {
+			atomic_store_explicit(&((struct service *)refcon)->report_interval, interval, memory_order_relaxed);
+		}
 	}
 	if (told == NULL) {
 		told = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
@@ -249,6 +260,11 @@ static const struct virtual_service_callbacks service_callbacks = {
 	.copyProperty = service_copy_property,
 };
 
+static const struct virtual_service_callbacks motion_callbacks = {
+	.version = 2, .notification = service_notification, .setProperty = service_set_property,
+	.copyProperty = service_copy_property, .copyEvent = motion_hid_copy_event,
+};
+
 /*
  * A HID service of ours inside the event server: built in, with one usage.
  *
@@ -263,10 +279,11 @@ static const struct virtual_service_callbacks service_callbacks = {
  * KEPT, if not NULL, is given the service's own state, for a caller that reads what clients set on it.
  */
 static IOHIDServiceClientRef
-make_service_kept(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display,
-    struct service **kept)
+make_input_service(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display,
+    bool require_open, uint32_t motion_type, struct service **kept)
 {
 	struct service *made = calloc(1, sizeof(*made));
+	if (made == NULL) return NULL;
 	IOHIDServiceClientRef service = NULL;
 	CFMutableDictionaryRef properties = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
 	    &kCFTypeDictionaryValueCallBacks);
@@ -302,14 +319,17 @@ make_service_kept(IOHIDEventSystemClientRef client, const char *product, int pag
 	CFRelease(pair);
 	/* the dictionary stays: it is what service_copy_property() answers from */
 	made->properties = properties;
-	made->report_interval = -1;
+	atomic_init(&made->opened, false);
+	atomic_init(&made->report_interval, -1);
+	made->motion_type = motion_type;
 	if (kept != NULL) {
 		*kept = made;
 	}
 	for (int attempt = 1; attempt <= 20; attempt++) {
 		made->opened = false;
-		service = IOHIDVirtualServiceClientCreateWithCallbacks(client, properties, &service_callbacks, NULL, made);
-		if (service == NULL) {
+		service = IOHIDVirtualServiceClientCreateWithCallbacks(client, properties,
+		    motion_type ? &motion_callbacks : &service_callbacks, NULL, made);
+		if (service == NULL || !require_open) {
 			break;
 		}
 		for (int tenths = 0; tenths < 20 && !made->opened; tenths++) {
@@ -324,6 +344,13 @@ make_service_kept(IOHIDEventSystemClientRef client, const char *product, int pag
 		service = NULL;
 	}
 	return service;
+}
+
+static IOHIDServiceClientRef
+make_service_kept(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display,
+    struct service **kept)
+{
+	return make_input_service(client, product, page, usage, display, true, 0, kept);
 }
 
 static IOHIDServiceClientRef
@@ -488,6 +515,7 @@ static void script_start(IOHIDServiceClientRef screen, IOHIDServiceClientRef but
 #include "hid_motion.h"
 /* ... and the gyroscope's rates, for the same, as a third */
 #include "hid_gyro.h"
+#include "MotionHID.inc"
 
 /*
  * /dev/hakios-touch, opened for reading. One program may read it (board/input.c): while another does -- a
