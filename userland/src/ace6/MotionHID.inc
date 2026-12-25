@@ -39,6 +39,7 @@ motion_hid_fresh(uint64_t timestamp, uint64_t now)
 }
 
 #include "MotionFusionHID.inc"
+#include "MotionOrientation.inc"
 
 static IOHIDEventRef
 motion_hid_event(unsigned index, const struct ace6_motion_snapshot_v2 *sample)
@@ -86,12 +87,13 @@ motion_hid_update(struct motion_hid_stream *stream, const struct ace6_motion_sna
 	if (stamp) stream->last_sample = stamp;
 	os_unfair_lock_unlock(&motion_hid_lock);
 
-	if (stream->service == NULL || (stamp == previous && sample->sample.sequence == sequence) ||
-	    !motion_hid_fresh(stamp, mach_absolute_time())) return;
+	const bool fresh = motion_hid_fresh(stamp, mach_absolute_time());
+	unsigned index = (unsigned)(stream - motion_hid_streams);
+	if (index == ACE6_MOTION_ACCEL && (!stamp || fresh)) motion_orientation_update(&sample->sample);
+	if (stream->service == NULL || (stamp == previous && sample->sample.sequence == sequence) || !fresh) return;
 	const long long interval = atomic_load_explicit(&stream->properties->report_interval, memory_order_relaxed);
 	if (interval == 0 || (stream->last_sent && stamp <= stream->last_sent) ||
 	    (interval > 0 && stream->last_sent && micros(stamp - stream->last_sent) < (uint64_t)interval)) return;
-	unsigned index = (unsigned)(stream - motion_hid_streams);
 	IOHIDEventRef event = motion_hid_event(index, sample);
 	if (event == NULL) return;
 	bool sent = IOHIDVirtualServiceClientDispatchEvent(stream->service, event);
@@ -171,6 +173,7 @@ motion_hid_drain(IOHIDEventSystemClientRef client, const struct ace6_motion_batc
 			motion_hid_publish(client, i, &sample, mag_attempted);
 		}
 	}
+	motion_orientation_publish();
 }
 
 static bool motion_fusion_requested;
@@ -221,6 +224,7 @@ motion_hid_run(void *context)
 			for (unsigned i = 0; i < ACE6_MOTION_STREAMS; i++) {
 				motion_hid_publish(client, i, &update.streams[i], &mag_attempted);
 			}
+			motion_orientation_publish();
 		} while (motion_hid_wait(fd, &update, &legacy) == 0);
 	}
 	for (unsigned i = 0; i < ACE6_MOTION_STREAMS; i++) {

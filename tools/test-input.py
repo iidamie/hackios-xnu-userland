@@ -42,6 +42,7 @@ static std::vector<hakios_touch> sent;
 static size_t next_read;
 static unsigned read_calls, releases, opens, closes, scripts, signals;
 static bool missing_buttons, missing_screen, fail_open;
+static bool use_motion_hid, orientation_called, motion_called, gyro_called;
 static void say(const char *, ...) {}
 static unsigned micros(uint64_t t) { return (unsigned)t; }
 static int pthread_setname_np(const char *) { return 0; }
@@ -62,10 +63,10 @@ static IOHIDServiceClientRef make_service(void *, const char *, int, int, bool s
     return screen ? (missing_screen ? nullptr : (void *)2) :
         (missing_buttons ? nullptr : (void *)3);
 }
-static void orientation_start(void *) {}
-static void motion_start(void *) {}
-static void gyro_start(void *) {}
-static bool motion_hid_start(void *) { return false; }
+static void orientation_start(void *) { orientation_called = true; }
+static void motion_start(void *) { motion_called = true; }
+static void gyro_start(void *) { gyro_called = true; }
+static bool motion_hid_start(void *) { return use_motion_hid; }
 static void dispatch_semaphore_signal(unsigned) { ++signals; }
 static void script_start(void *, void *) { ++scripts; }
 static void release_all(void *, void *) { ++releases; }
@@ -96,6 +97,7 @@ static hakios_touch sample(unsigned type, unsigned finger, unsigned stamp) {
 }
 static void run() {
     next_read = read_calls = releases = opens = closes = scripts = signals = 0;
+    orientation_called = motion_called = gyro_called = false;
     clock_us = 1000; sent.clear();
     try { input_thread(nullptr); } catch (const Done &) {}
 }
@@ -111,6 +113,16 @@ static void expect(std::initializer_list<unsigned> times) {
     }
 }
 int main() {
+    /* The SSC reader owns rotation along with its raw motion streams. */
+    use_motion_hid = true;
+    reads = {{{sample(1,0,1)}}};
+    run();
+    assert(!orientation_called && !motion_called && !gyro_called);
+    use_motion_hid = false;
+    reads = {{{sample(1,0,1)}}};
+    run();
+    assert(orientation_called && motion_called && gyro_called);
+
     /* Interleaved fingers retain their last moves before each up/down.
      * Button transitions and the screenshot chord keep their ordering. */
     reads = {{{sample(1,0,1), sample(1,1,2), sample(2,0,3), sample(2,1,4),

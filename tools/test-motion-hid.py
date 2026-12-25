@@ -40,6 +40,15 @@ static unsigned dispatched;
 static bool accept = true;
 static bool v2_supported = true;
 static unsigned v2_requests;
+static bool orientation_ready;
+static unsigned orientation_notifications;
+static int reported_orientation;
+static bool motion_orientation_notify(int orientation) {
+    if (!orientation_ready) return false;
+    reported_orientation = orientation;
+    orientation_notifications++;
+    return true;
+}
 static int mock_ioctl(int fd, unsigned long request, void *update) {
     assert(fd == 10);
     if (request == ACE6_SENSORS_WAIT_BATCH) { errno = ENOTTY; return -1; }
@@ -175,6 +184,49 @@ static void check_fusion(void) {
     assert(!state.gyro_ticks && state.sequence == 101 && state.last_stamp == rotation.stamp);
 }
 
+static void check_orientation(void) {
+    struct ace6_motion_batch batch = {0};
+    struct ace6_motion_batch_stream *accel = &batch.streams[ACE6_MOTION_ACCEL];
+    bool mag_attempted = true;
+    motion_hid_streams[ACE6_MOTION_ACCEL] = (struct motion_hid_stream){0};
+    clock_us = 6000000;
+    accel->count = 1;
+    accel->discontinuity = 1;
+    accel->frames[0] = frame(1, clock_us, 0, 9807, 0);
+    motion_hid_drain(NULL, &batch, &mag_attempted);
+    assert(!orientation_notifications && motion_orientation.current == ORIENT_PORTRAIT);
+
+    orientation_ready = true;
+    accel->discontinuity = 0;
+    motion_hid_drain(NULL, &batch, &mag_attempted);
+    assert(orientation_notifications == 1 && reported_orientation == ORIENT_PORTRAIT);
+    motion_hid_drain(NULL, &batch, &mag_attempted);
+    assert(orientation_notifications == 1);
+
+    for (int sign = 1; sign >= -1; sign -= 2) {
+        for (unsigned i = 0; i < 12; i++) {
+            clock_us += 100000;
+            accel->frames[0] = frame(i + 2, clock_us, sign * 9807, 0, 0);
+            motion_hid_drain(NULL, &batch, &mag_attempted);
+        }
+        assert(reported_orientation == (sign > 0 ? ORIENT_LANDSCAPE_LEFT : ORIENT_LANDSCAPE_RIGHT));
+    }
+
+    unsigned before = orientation_notifications;
+    accel->discontinuity = 1;
+    clock_us += 3000000;
+    motion_hid_drain(NULL, &batch, &mag_attempted);
+    assert(orientation_notifications == before && motion_orientation.current == ORIENT_UNKNOWN);
+    accel->discontinuity = 0;
+    accel->frames[0] = frame(1, clock_us, 0, 0, 0);
+    motion_hid_drain(NULL, &batch, &mag_attempted);
+    assert(orientation_notifications == before);
+    clock_us += 100000;
+    accel->frames[0] = frame(2, clock_us, 0, 9807, 0);
+    motion_hid_drain(NULL, &batch, &mag_attempted);
+    assert(orientation_notifications == before + 1 && reported_orientation == ORIENT_PORTRAIT);
+}
+
 int main(void) {
     struct service accel = { .report_interval = 100000, .motion_type = ACE6_HID_ACCEL };
     struct motion_hid_stream *stream = &motion_hid_streams[ACE6_MOTION_ACCEL];
@@ -256,8 +308,10 @@ int main(void) {
     assert(motion_hid_wait(10, &update, &legacy) == 0 && v2_requests == 2 && update.revision == 2);
     assert(update.streams[ACE6_MOTION_GYRO].sample.sequence == 1 && !update.streams[ACE6_MOTION_MAG].sample.sequence);
     check_fusion();
+    check_orientation();
     puts("Motion HID units, timestamps, report intervals, invalidation, and legacy ioctl fallback passed");
     puts("Motion fusion SSC pairing, type-3 reports, 90-degree integration, gap reset and report control passed");
+    puts("SSC rotation delivery, initial readiness, both landscape directions and discontinuity passed");
 }
 '''
 
@@ -280,5 +334,6 @@ with tempfile.TemporaryDirectory() as directory:
     path.write_text(FIXTURE + motion[first:last] + register_stub + motion[publish:run] + CHECKS)
     exe = directory / 'motion'
     subprocess.run(['clang', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
-                    '-I', str(directory), '-I', str(ABI), '-I', str(SOURCE.parent), str(path), '-lm', '-o', str(exe)], check=True)
+                    '-I', str(directory), '-I', str(ABI), '-I', str(SOURCE.parent),
+                    '-iquote', str(ABI.parents[3] / 'common/drivers/board'), str(path), '-lm', '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
